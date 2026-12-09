@@ -104,6 +104,16 @@ pub struct ProductContextRecord {
     pub updated_at: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UsageStatRecord {
+    pub service: String,
+    pub calls_today: i64,
+    pub total_calls: i64,
+    pub units_total: f64,
+    pub estimated_cost_usd: f64,
+    pub last_used: String,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct SceneInput {
     #[serde(default)]
@@ -218,6 +228,14 @@ const SCHEMA_STATEMENTS: &[&str] = &[
         tone VARCHAR(200) DEFAULT '',
         cta_url VARCHAR(300) DEFAULT '',
         updated_at DATETIME
+    )",
+    "CREATE TABLE IF NOT EXISTS usage_stats (
+        service VARCHAR(80) PRIMARY KEY,
+        calls_today INTEGER DEFAULT 0,
+        total_calls INTEGER DEFAULT 0,
+        units_total FLOAT DEFAULT 0.0,
+        estimated_cost_usd FLOAT DEFAULT 0.0,
+        last_used VARCHAR(40) DEFAULT ''
     )",
 ];
 
@@ -1210,5 +1228,117 @@ impl DbPool {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub async fn log_usage(&self, service: &str, units_delta: f64, cost_usd_delta: f64) -> Result<(), String> {
+        let now = Utc::now();
+        let today = now.format("%Y-%m-%d").to_string();
+        let ts = now.format("%Y-%m-%d %H:%M:%S").to_string();
+
+        if let Some(ref turso) = self.turso {
+            let res = turso
+                .exec(
+                    "SELECT calls_today, total_calls, COALESCE(units_total, 0.0), COALESCE(estimated_cost_usd, 0.0), COALESCE(last_used, '')
+                     FROM usage_stats WHERE service = ?1",
+                    vec![hrana_text(service)],
+                )
+                .await?;
+            let rows = res["rows"].as_array().cloned().unwrap_or_default();
+            if let Some(r) = rows.into_iter().next() {
+                let prev_today = cell_i64(&r[0]);
+                let prev_total = cell_i64(&r[1]);
+                let prev_units = cell_f64(&r[2]);
+                let prev_cost = cell_f64(&r[3]);
+                let last_used = cell_str(&r[4]);
+                let calls_today = if last_used.starts_with(&today) { prev_today + 1 } else { 1 };
+                turso
+                    .exec(
+                        "UPDATE usage_stats SET calls_today = ?1, total_calls = ?2, units_total = ?3, estimated_cost_usd = ?4, last_used = ?5 WHERE service = ?6",
+                        vec![
+                            hrana_int(calls_today),
+                            hrana_int(prev_total + 1),
+                            hrana_float(prev_units + units_delta),
+                            hrana_float(prev_cost + cost_usd_delta),
+                            hrana_text(&ts),
+                            hrana_text(service),
+                        ],
+                    )
+                    .await?;
+            } else {
+                turso
+                    .exec(
+                        "INSERT INTO usage_stats (service, calls_today, total_calls, units_total, estimated_cost_usd, last_used) VALUES (?1, 1, 1, ?2, ?3, ?4)",
+                        vec![
+                            hrana_text(service),
+                            hrana_float(units_delta),
+                            hrana_float(cost_usd_delta),
+                            hrana_text(&ts),
+                        ],
+                    )
+                    .await?;
+            }
+            return Ok(());
+        }
+
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        let existing: Option<(i64, i64, f64, f64, String)> = conn
+            .query_row(
+                "SELECT calls_today, total_calls, COALESCE(units_total, 0.0), COALESCE(estimated_cost_usd, 0.0), COALESCE(last_used, '') FROM usage_stats WHERE service = ?1",
+                params![service],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        if let Some((prev_today, prev_total, prev_units, prev_cost, last_used)) = existing {
+            let calls_today = if last_used.starts_with(&today) { prev_today + 1 } else { 1 };
+            conn.execute(
+                "UPDATE usage_stats SET calls_today = ?1, total_calls = ?2, units_total = ?3, estimated_cost_usd = ?4, last_used = ?5 WHERE service = ?6",
+                params![calls_today, prev_total + 1, prev_units + units_delta, prev_cost + cost_usd_delta, ts, service],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "INSERT INTO usage_stats (service, calls_today, total_calls, units_total, estimated_cost_usd, last_used) VALUES (?1, 1, 1, ?2, ?3, ?4)",
+                params![service, units_delta, cost_usd_delta, ts],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub async fn list_usage_stats(&self) -> Result<Vec<UsageStatRecord>, String> {
+        let sql = "SELECT service, calls_today, total_calls, COALESCE(units_total, 0.0), COALESCE(estimated_cost_usd, 0.0), COALESCE(last_used, '')
+                   FROM usage_stats ORDER BY total_calls DESC";
+        if let Some(ref turso) = self.turso {
+            let res = turso.exec(sql, vec![]).await?;
+            let rows = res["rows"].as_array().cloned().unwrap_or_default();
+            return Ok(rows
+                .into_iter()
+                .map(|r| UsageStatRecord {
+                    service: cell_str(&r[0]),
+                    calls_today: cell_i64(&r[1]),
+                    total_calls: cell_i64(&r[2]),
+                    units_total: cell_f64(&r[3]),
+                    estimated_cost_usd: cell_f64(&r[4]),
+                    last_used: cell_str(&r[5]),
+                })
+                .collect());
+        }
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(UsageStatRecord {
+                    service: row.get(0)?,
+                    calls_today: row.get(1)?,
+                    total_calls: row.get(2)?,
+                    units_total: row.get(3)?,
+                    estimated_cost_usd: row.get(4)?,
+                    last_used: row.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 }

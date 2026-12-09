@@ -84,17 +84,29 @@ window.showToast = (msg) => {
       engPill.className = "pill ok";
     }
 
-    const apiPill = document.getElementById("pill-api");
-    apiPill.textContent = h.google_api_configured ? "Google API: OK" : "Google API: Sem Chave";
-    apiPill.className = "pill " + (h.google_api_configured ? "ok" : "warn");
+    const tursoPill = document.getElementById("pill-turso");
+    if (tursoPill) {
+      tursoPill.textContent = h.turso_configured ? "Turso: OK" : "SQLite: Local";
+      tursoPill.className = "pill " + (h.turso_configured ? "ok" : "warn");
+    }
 
-    const blPill = document.getElementById("pill-blender");
-    blPill.textContent = h.blender_available ? "Blender 5.3: OK" : "Blender: Não encontrado";
-    blPill.className = "pill " + (h.blender_available ? "ok" : "warn");
+    const dsPill = document.getElementById("pill-deepseek");
+    if (dsPill) {
+      dsPill.textContent = h.deepseek_configured ? "DeepSeek: OK" : "DeepSeek: Sem Chave";
+      dsPill.className = "pill " + (h.deepseek_configured ? "ok" : "warn");
+    }
+
+    const apiPill = document.getElementById("pill-api");
+    if (apiPill) {
+      apiPill.textContent = h.google_api_configured ? "Gemini: OK" : "Gemini: Sem Chave";
+      apiPill.className = "pill " + (h.google_api_configured ? "ok" : "warn");
+    }
 
     const ffPill = document.getElementById("pill-ffmpeg");
-    ffPill.textContent = h.ffmpeg_available ? "FFmpeg: OK" : "FFmpeg: Ausente";
-    ffPill.className = "pill " + (h.ffmpeg_available ? "ok" : "warn");
+    if (ffPill) {
+      ffPill.textContent = h.ffmpeg_available ? "FFmpeg: OK" : "FFmpeg: Ausente";
+      ffPill.className = "pill " + (h.ffmpeg_available ? "ok" : "warn");
+    }
 
     await loadKaggleHealth();
   }
@@ -524,6 +536,109 @@ window.showToast = (msg) => {
     chip.addEventListener("click", () => sendHermesMessage(chip.dataset.prompt));
   });
 
+  async function loadAdminOverview() {
+    const cardsEl = document.getElementById("admin-health-cards");
+    const tableEl = document.getElementById("admin-usage-table");
+    const costEl = document.getElementById("admin-total-cost");
+    if (!cardsEl || !tableEl) return;
+
+    try {
+      const res = await fetch("/api/v1/admin/overview");
+      const d = await res.json();
+      const upMins = Math.floor((d.server?.uptime_seconds || 0) / 60);
+      const kag = d.kaggle || {};
+      const kagState = !kag.configured
+        ? "Não configurado"
+        : kag.reachable
+        ? `Online (${kag.worker?.gpus || 2} GPU · ${kag.session_online_minutes || 0} min)`
+        : `Offline (${kag.error ? "túnel expirado" : "desconectado"})`;
+
+      const cards = [
+        {
+          title: "Servidor Render (Rust)",
+          status: "Online",
+          ok: true,
+          detail: `Uptime atual: ${upMins} min · Hiberna após ${d.server?.render_free_sleep_minutes || 15} min sem tráfego (Free)`,
+        },
+        {
+          title: "Banco Turso (libSQL)",
+          status: d.turso?.configured ? "Online" : "Local SQLite",
+          ok: !!d.turso?.configured,
+          detail: `Latência: ${d.turso?.latency_ms ?? 0} ms · Plano Free`,
+        },
+        {
+          title: "Kaggle GPU (2× T4)",
+          status: kag.reachable ? "Online" : "Offline",
+          ok: !!kag.reachable,
+          detail: `${kagState} · Limite: ${kag.max_session_hours || 9}h/sessão · Cota: ${kag.weekly_quota_hours || 30}h/sem (US$ 0,00)`,
+        },
+        {
+          title: "DeepSeek & Gemini",
+          status: d.deepseek?.configured && d.gemini?.configured ? "Online" : "Parcial",
+          ok: !!(d.deepseek?.configured && d.gemini?.configured),
+          detail: `DeepSeek: ${d.deepseek?.configured ? "OK" : "Ausente"} · Gemini TTS hoje: ${d.gemini?.tts_calls_today ?? 0}/${d.gemini?.free_tts_daily_limit ?? 10}`,
+        },
+      ];
+
+      cardsEl.innerHTML = cards
+        .map(
+          (c) => `
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <h3 style="margin:0;">${c.title}</h3>
+              <span class="pill ${c.ok ? "ok" : "warn"}">${c.status}</span>
+            </div>
+            <p class="muted" style="font-size:12px;">${c.detail}</p>
+          </div>`
+        )
+        .join("");
+
+      if (costEl) {
+        costEl.textContent = `Total: US$ ${(d.costs?.total_usd ?? 0).toFixed(4)} (R$ ${(d.costs?.total_brl ?? 0).toFixed(2)})`;
+      }
+
+      const rows = d.usage || [];
+      if (!rows.length) {
+        tableEl.innerHTML = `<p class="muted">Nenhum consumo registrado ainda.</p>`;
+      } else {
+        tableEl.innerHTML = `
+          <table style="width:100%;border-collapse:collapse;font-size:12px;">
+            <thead>
+              <tr style="border-bottom:1px solid var(--border);text-align:left;color:var(--muted);">
+                <th style="padding:8px;">Serviço</th>
+                <th style="padding:8px;">Hoje</th>
+                <th style="padding:8px;">Total</th>
+                <th style="padding:8px;">Unidades (Tokens/Seg)</th>
+                <th style="padding:8px;">Custo Est. (USD)</th>
+                <th style="padding:8px;">Último Uso</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rows
+                .map(
+                  (r) => `
+                <tr style="border-bottom:1px solid var(--border);">
+                  <td style="padding:8px;font-family:var(--font-mono);">${r.service}</td>
+                  <td style="padding:8px;">${r.calls_today}</td>
+                  <td style="padding:8px;">${r.total_calls}</td>
+                  <td style="padding:8px;">${Number(r.units_total || 0).toFixed(1)}</td>
+                  <td style="padding:8px;font-family:var(--font-mono);">$${Number(r.estimated_cost_usd || 0).toFixed(4)}</td>
+                  <td style="padding:8px;color:var(--muted);">${r.last_used || "-"}</td>
+                </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>`;
+      }
+    } catch {}
+  }
+
+  document.getElementById("btn-admin-refresh")?.addEventListener("click", async () => {
+    await loadHealth();
+    await loadAdminOverview();
+    window.showToast("Painel Admin atualizado.");
+  });
+
   (async () => {
     await loadHealth();
     libraryManifest = await window.CharacterBuilder.load();
@@ -535,5 +650,10 @@ window.showToast = (msg) => {
     await loadProjects();
     await loadProductsAndTraffic();
     await loadHermesHistory();
+    await loadAdminOverview();
+    setInterval(() => {
+      loadHealth();
+      loadAdminOverview();
+    }, 30000);
   })();
 })();

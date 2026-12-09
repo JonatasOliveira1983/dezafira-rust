@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Desafira — Estúdio de Mídia &amp; Tráfego 9:16</title>
-  <link rel="stylesheet" href="/static/css/studio.css?v=2.0.1" />
+  <link rel="stylesheet" href="/static/css/studio.css?v=2.0.2" />
 </head>
 <body>
   <header class="mobile-topbar">
@@ -55,13 +55,18 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
             Produtos &amp; SEO
           </button>
+          <button class="tab-btn" data-tab="admin">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            Admin &amp; Custos
+          </button>
         </nav>
       </div>
 
       <div class="status-stack" id="system-status">
         <span class="pill ok" id="pill-engine">Rust: Axum</span>
+        <span class="pill" id="pill-turso">Turso: ...</span>
+        <span class="pill" id="pill-deepseek">DeepSeek: ...</span>
         <span class="pill" id="pill-api">Gemini: ...</span>
-        <span class="pill" id="pill-blender">Blender: ...</span>
         <span class="pill" id="pill-ffmpeg">FFmpeg: ...</span>
         <span class="pill" id="pill-kaggle">Kaggle GPU: ...</span>
       </div>
@@ -272,6 +277,27 @@
           </div>
         </div>
       </section>
+
+      <!-- TAB 7: ADMIN & CUSTOS -->
+      <section class="tab-panel" id="tab-admin">
+        <div class="panel-header">
+          <div>
+            <h1>Admin, Saúde &amp; Custos</h1>
+            <p>Monitoramento ao vivo (atualiza a cada 30s): serviços online/offline, tempo de sessão e gastos estimados.</p>
+          </div>
+          <button class="btn btn-gold" id="btn-admin-refresh">Atualizar Agora</button>
+        </div>
+
+        <div class="studio-top-grid" id="admin-health-cards"></div>
+
+        <div class="card" style="margin-top:16px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
+            <h3>Consumo &amp; Gastos por Serviço (Turso)</h3>
+            <span id="admin-total-cost" class="hermes-badge">Total: US$ 0.0000 (R$ 0,00)</span>
+          </div>
+          <div id="admin-usage-table" style="overflow-x:auto;"></div>
+        </div>
+      </section>
     </main>
 
     <!-- RIGHT PANEL: HERMES ORCHESTRATOR -->
@@ -300,8 +326,8 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/js/curves_editor.js?v=2.0.1"></script>
-  <script src="/static/js/character_builder.js?v=2.0.1"></script>
-  <script src="/static/js/app.js?v=2.0.1"></script>
+  <script src="/static/js/curves_editor.js?v=2.0.2"></script>
+  <script src="/static/js/character_builder.js?v=2.0.2"></script>
+  <script src="/static/js/app.js?v=2.0.2"></script>
 </body>
 </html>

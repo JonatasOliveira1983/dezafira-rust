@@ -43,6 +43,7 @@ struct AppState {
     settings: Settings,
     db: DbPool,
     kaggle_url: Arc<RwLock<String>>,
+    started_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl AppState {
@@ -114,6 +115,7 @@ async fn main() {
         settings: settings.clone(),
         db,
         kaggle_url: Arc::new(RwLock::new(initial_kaggle_url)),
+        started_at: chrono::Utc::now(),
     };
 
     let api_v1 = Router::new()
@@ -135,7 +137,8 @@ async fn main() {
         .route("/traffic/campaigns", get(list_traffic_campaigns).post(create_traffic_campaign))
         .route("/hermes/chat", post(hermes_chat))
         .route("/hermes/history", get(hermes_history).delete(hermes_clear))
-        .route("/products", get(list_products).post(upsert_product));
+        .route("/products", get(list_products).post(upsert_product))
+        .route("/admin/overview", get(admin_overview));
 
     let mut app = Router::new()
         .route("/", get(studio_home))
@@ -374,6 +377,8 @@ async fn synthesize_voice(
     )
     .await
     .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+    let svc = if res.voice_name.contains("Kaggle") { "kaggle_tts" } else { "gemini_tts" };
+    let _ = state.db.log_usage(svc, res.duration_seconds, 0.0).await;
     Ok(Json(serde_json::to_value(res).unwrap()))
 }
 
@@ -392,6 +397,7 @@ async fn build_script(
     )
     .await
     .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+    let _ = state.db.log_usage("gemini_text", 1.0, 0.0).await;
     Ok(Json(res))
 }
 
@@ -652,6 +658,10 @@ async fn kaggle_register(
         .set_setting("kaggle_worker_url", &clean)
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let _ = state
+        .db
+        .set_setting("kaggle_registered_at", &chrono::Utc::now().to_rfc3339())
+        .await;
     {
         let mut guard = state.kaggle_url.write().await;
         *guard = clean.clone();
@@ -667,6 +677,7 @@ async fn kaggle_video(
     let (path, url) = generate_video_kaggle(&eff, &body)
         .await
         .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+    let _ = state.db.log_usage("kaggle_video", 1.0, 0.0).await;
     Ok(Json(json!({
         "video_path": path.to_string_lossy(),
         "video_url": url,
@@ -682,6 +693,7 @@ async fn kaggle_llm(
     let res = generate_llm_kaggle(&eff, &body)
         .await
         .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+    let _ = state.db.log_usage("kaggle_llm", 1.0, 0.0).await;
     Ok(Json(res))
 }
 
@@ -821,4 +833,74 @@ async fn upsert_product(
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(json!({ "ok": true, "slug": slug })))
+}
+
+async fn admin_overview(State(state): State<AppState>) -> Json<Value> {
+    let eff = state.effective_settings().await;
+    let uptime_secs = (chrono::Utc::now() - state.started_at).num_seconds().max(0);
+
+    let db_t0 = std::time::Instant::now();
+    let usage = state.db.list_usage_stats().await.unwrap_or_default();
+    let db_latency_ms = db_t0.elapsed().as_millis() as u64;
+
+    let kaggle_health = check_kaggle_health(&eff).await;
+    let registered_at = state
+        .db
+        .get_setting("kaggle_registered_at")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let kaggle_online_mins = chrono::DateTime::parse_from_rfc3339(&registered_at)
+        .ok()
+        .map(|dt| (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_minutes().max(0))
+        .unwrap_or(0);
+
+    let total_cost_usd: f64 = usage.iter().map(|u| u.estimated_cost_usd).sum();
+    let gemini_tts_today: i64 = usage
+        .iter()
+        .find(|u| u.service == "gemini_tts")
+        .map(|u| u.calls_today)
+        .unwrap_or(0);
+
+    Json(json!({
+        "server": {
+            "engine": "rust-axum",
+            "started_at": state.started_at.to_rfc3339(),
+            "uptime_seconds": uptime_secs,
+            "render_free_sleep_minutes": 15,
+            "ffmpeg_available": resolve_ffmpeg_executable(&eff).is_ok()
+        },
+        "turso": {
+            "configured": state.db.is_turso(),
+            "status": if state.db.is_turso() { "Online (Turso libSQL)" } else { "Local (SQLite)" },
+            "latency_ms": db_latency_ms
+        },
+        "deepseek": {
+            "configured": !eff.deepseek_api_key.is_empty(),
+            "model": eff.deepseek_model
+        },
+        "gemini": {
+            "configured": !eff.google_api_key.is_empty(),
+            "tts_model": eff.gemini_tts_model,
+            "text_model": eff.gemini_text_model,
+            "tts_calls_today": gemini_tts_today,
+            "free_tts_daily_limit": 10
+        },
+        "kaggle": {
+            "configured": !eff.kaggle_worker_url.is_empty(),
+            "reachable": kaggle_health["reachable"].as_bool().unwrap_or(false),
+            "worker": kaggle_health["worker"],
+            "error": kaggle_health["error"],
+            "registered_at": registered_at,
+            "session_online_minutes": kaggle_online_mins,
+            "max_session_hours": 9,
+            "weekly_quota_hours": 30
+        },
+        "usage": usage,
+        "costs": {
+            "total_usd": (total_cost_usd * 10000.0).round() / 10000.0,
+            "total_brl": (total_cost_usd * 5.8 * 100.0).round() / 100.0
+        }
+    }))
 }

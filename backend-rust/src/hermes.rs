@@ -125,6 +125,10 @@ pub async fn run_hermes_chat(
                 return Err(format!("DeepSeek retornou {status}: {body}"));
             }
 
+            let total_tokens = body["usage"]["total_tokens"].as_f64().unwrap_or(450.0);
+            let cost_usd = (total_tokens / 1000.0) * 0.00028;
+            let _ = db.log_usage("deepseek_chat", total_tokens, cost_usd).await;
+
             let msg = &body["choices"][0]["message"];
             let tool_calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
 
