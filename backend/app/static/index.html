@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Desafira — Estúdio de Mídia &amp; Tráfego 9:16 (Rust)</title>
+  <link rel="stylesheet" href="/static/css/studio.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <polygon points="5 3 19 12 5 21 5 3"></polygon>
+      </svg>
+      <div>
+        <span class="brand-title">Desafira</span>
+        <span class="brand-sub">Estúdio Rust 9:16 • Mídia &amp; Tráfego</span>
+      </div>
+    </div>
+
+    <nav class="tabs" id="main-tabs">
+      <button class="tab-btn active" data-tab="results">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+        Resultados
+      </button>
+      <button class="tab-btn" data-tab="library">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+        Biblioteca Visual
+      </button>
+      <button class="tab-btn" data-tab="curves">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 20C8 20 8 4 14 4s4 16 7 16"/></svg>
+        Editor de Curvas
+      </button>
+      <button class="tab-btn" data-tab="studio">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+        Criar Vídeo
+      </button>
+      <button class="tab-btn" data-tab="kaggle">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/></svg>
+        Kaggle GPU
+      </button>
+    </nav>
+
+    <div class="status-pills" id="system-status">
+      <span class="pill ok" id="pill-engine">Rust: Axum</span>
+      <span class="pill" id="pill-api">API: ...</span>
+      <span class="pill" id="pill-blender">Blender: ...</span>
+      <span class="pill" id="pill-ffmpeg">FFmpeg: ...</span>
+      <span class="pill" id="pill-kaggle">Kaggle GPU: ...</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- TAB 1: RESULTADOS -->
+    <section class="tab-panel active" id="tab-results">
+      <div class="panel-header">
+        <div>
+          <h1>Galeria de Vídeos Gerados (1080×1920)</h1>
+          <p>Assista aos vídeos prontos, acompanhe renders em andamento e baixe o MP4 para YouTube Shorts, TikTok e Instagram.</p>
+        </div>
+        <button class="btn btn-gold" id="btn-refresh-projects">Atualizar Lista</button>
+      </div>
+      <div id="projects-grid" class="projects-grid"></div>
+    </section>
+
+    <!-- TAB 2: BIBLIOTECA VISUAL -->
+    <section class="tab-panel" id="tab-library">
+      <div class="panel-header">
+        <div>
+          <h1>Biblioteca Visual &amp; Montador 2D/3D</h1>
+          <p>Assets locais reutilizáveis: personagens 2D em camadas, 26 expressões faciais e cenários 3D Blender EEVEE.</p>
+        </div>
+      </div>
+      <div class="library-layout">
+        <aside class="builder-card">
+          <h2>Montador de Personagem</h2>
+          <div class="char-preview-box">
+            <canvas id="char-builder-canvas" width="280" height="280"></canvas>
+          </div>
+          <div class="form-grid">
+            <label>Cabeça <select id="cb-head"></select></label>
+            <label>Expressão <select id="cb-expression"></select></label>
+            <label>Cabelo <select id="cb-hair"></select></label>
+            <label>Pose <select id="cb-pose"></select></label>
+            <label>Roupa <select id="cb-outfit"></select></label>
+            <label>Objeto (Prop) <select id="cb-prop"></select></label>
+          </div>
+          <button class="btn btn-outline full-w" id="btn-copy-char">Copiar Preset do Personagem</button>
+        </aside>
+
+        <div class="assets-browser">
+          <div class="filter-bar" id="lib-filters">
+            <button class="filter-btn active" data-cat="scenes_3d">Cenários 3D (EEVEE)</button>
+            <button class="filter-btn" data-cat="heroes">Heróis Ilustrados (5)</button>
+            <button class="filter-btn" data-cat="expressions">Expressões (26)</button>
+            <button class="filter-btn" data-cat="poses">Poses (6)</button>
+            <button class="filter-btn" data-cat="heads">Cabeças</button>
+            <button class="filter-btn" data-cat="hair">Cabelos</button>
+            <button class="filter-btn" data-cat="outfits">Roupas</button>
+            <button class="filter-btn" data-cat="props">Props</button>
+            <button class="filter-btn" data-cat="audio">Áudios (BGM &amp; SFX)</button>
+          </div>
+          <div id="library-grid" class="library-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: EDITOR DE CURVAS -->
+    <section class="tab-panel" id="tab-curves">
+      <div class="panel-header">
+        <div>
+          <h1>Editor de Curvas de Movimento</h1>
+          <p>Speed Graph &amp; Value Graph para animações suaves de câmera, entrada de personagens e transições.</p>
+        </div>
+        <div class="curve-mode-switch">
+          <button class="btn btn-sm active" id="mode-speed">Velocidade</button>
+          <button class="btn btn-sm" id="mode-value">Valor</button>
+        </div>
+      </div>
+
+      <div class="curve-presets-bar" id="curve-presets-bar"></div>
+
+      <div class="curves-workspace">
+        <div class="curve-canvas-card">
+          <canvas id="curve-editor-canvas" width="680" height="380"></canvas>
+          <div class="curve-controls-row">
+            <label>P1 X <input type="number" id="p1x" step="0.01" min="0" max="1" /></label>
+            <label>P1 Y <input type="number" id="p1y" step="0.01" min="-0.5" max="1.5" /></label>
+            <label>P2 X <input type="number" id="p2x" step="0.01" min="0" max="1" /></label>
+            <label>P2 Y <input type="number" id="p2y" step="0.01" min="-0.5" max="1.5" /></label>
+            <button class="btn btn-outline btn-sm" id="btn-play-curve">Simular Movimento</button>
+          </div>
+        </div>
+
+        <div class="curve-preview-card">
+          <h3>Preview de Movimento</h3>
+          <div class="motion-stage" id="motion-stage">
+            <div class="motion-dot" id="motion-dot"></div>
+          </div>
+          <p class="muted" id="curve-desc"></p>
+          <div class="save-curve-box">
+            <input type="text" id="new-curve-name" placeholder="Nome do novo preset..." />
+            <button class="btn btn-gold btn-sm" id="btn-save-curve">Salvar Preset</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: CRIAR VÍDEO -->
+    <section class="tab-panel" id="tab-studio">
+      <div class="panel-header">
+        <div>
+          <h1>Estúdio de Roteiro, Voz &amp; Render</h1>
+          <p>Gere roteiros em cenas de 1,0s–1,5s com Gemini, teste a narração da Google API e renderize em 9:16.</p>
+        </div>
+      </div>
+
+      <div class="studio-top-grid">
+        <div class="card">
+          <h3>1. Ideia &amp; Roteiro Automático (Gemini)</h3>
+          <div class="row-gap">
+            <input type="text" id="script-topic" placeholder="Ex: O dia em que um estagiário colocou um botão de café grátis na copa..." />
+            <button class="btn btn-gold" id="btn-gen-script">Gerar Cenas</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>2. Voz Google (Gemini 2.5 Flash TTS)</h3>
+          <div class="row-gap">
+            <select id="voice-select"></select>
+            <button class="btn btn-outline" id="btn-test-voice">Ouvir Teste</button>
+          </div>
+          <audio id="voice-test-audio" controls class="audio-preview hidden"></audio>
+        </div>
+      </div>
+
+      <div class="card project-meta-bar">
+        <input type="text" id="project-title" placeholder="Título do vídeo (ex: O Botão do Café Grátis)" />
+        <select id="bgm-select" style="max-width: 260px;"></select>
+        <button class="btn btn-outline" id="btn-add-scene">+ Adicionar Cena</button>
+        <button class="btn btn-gold" id="btn-create-render">Criar &amp; Renderizar MP4 9:16</button>
+      </div>
+
+      <div id="scenes-timeline" class="scenes-timeline"></div>
+    </section>
+
+    <!-- TAB 5: KAGGLE GPU WORKER -->
+    <section class="tab-panel" id="tab-kaggle">
+      <div class="panel-header">
+        <div>
+          <h1>Kaggle GPU Worker (Wan2.1 + LTX-Video + Kokoro + Qwen3)</h1>
+          <p>Conectado ao kernel <strong>jonatasoliveira1983/instatikyou-gpu-worker</strong> via Cloudflare Tunnel (sem ComfyUI).</p>
+        </div>
+        <button class="btn btn-gold" id="btn-kaggle-check">Verificar Conexão</button>
+      </div>
+
+      <div class="card" style="margin-bottom: 16px;">
+        <h3>Status do Worker Remoto</h3>
+        <p id="kaggle-status-text" class="muted">Verificando...</p>
+      </div>
+
+      <div class="studio-top-grid">
+        <div class="card">
+          <h3>Gerar Vídeo na GPU (Wan2.1 / LTX-Video)</h3>
+          <div class="form-grid">
+            <label>Modelo
+              <select id="kaggle-video-model">
+                <option value="wan2.1">Wan2.1-T2V-1.3B (Text-to-Video)</option>
+                <option value="ltx">LTX-Video (Rápido)</option>
+              </select>
+            </label>
+            <label>Prompt (em inglês para melhor resultado)
+              <input type="text" id="kaggle-video-prompt" placeholder="A 2D cartoon character shocked in a golden modern office, vertical 9:16" />
+            </label>
+          </div>
+          <div style="margin-top: 12px;">
+            <button class="btn btn-gold" id="btn-kaggle-video">Gerar Clipe MP4</button>
+          </div>
+          <video id="kaggle-video-preview" controls class="hidden" style="margin-top: 12px; width: 100%; max-height: 360px; border-radius: 8px;"></video>
+        </div>
+
+        <div class="card">
+          <h3>Qwen3-Coder-30B (LLM na GPU Kaggle)</h3>
+          <div class="form-grid">
+            <label>Prompt
+              <textarea id="kaggle-llm-prompt" rows="4" placeholder="Crie um gancho viral de 15 palavras para Shorts..."></textarea>
+            </label>
+          </div>
+          <div style="margin-top: 12px;">
+            <button class="btn btn-outline" id="btn-kaggle-llm">Executar no Qwen3</button>
+          </div>
+          <pre id="kaggle-llm-output" class="muted" style="margin-top: 12px; white-space: pre-wrap;"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/js/curves_editor.js"></script>
+  <script src="/static/js/character_builder.js"></script>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>

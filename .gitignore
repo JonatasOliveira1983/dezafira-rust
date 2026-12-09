@@ -1,0 +1,39 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Generated media & temp renders
+backend/storage/renders/*.mp4
+backend/storage/audio/*.wav
+backend/storage/audio/*.mp3
+backend/storage/temp/
+!backend/storage/renders/.gitkeep
+!backend/storage/audio/.gitkeep
+!backend/storage/temp/.gitkeep
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Rust
+backend-rust/target/
+
+# Large external/reference assets & worker outputs
+backend/storage/references/
+tools/stickman-video-director/
+kaggle_worker/out/

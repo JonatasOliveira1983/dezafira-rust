@@ -1,0 +1,379 @@
+/**
+ * InstaTikYou Local Studio Main Controller
+ */
+window.showToast = (msg) => {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  setTimeout(() => el.classList.add("hidden"), 3200);
+};
+
+(() => {
+  let libraryManifest = null;
+  let curvePresets = [];
+  let timelineScenes = [
+    {
+      narration_text: "Em 2026, um estagiário colocou um botão de café grátis na copa.",
+      duration_seconds: 1.5,
+      scene_3d_id: "office_coffee_3d",
+      char_head: "head_cream",
+      char_expression: "surprised",
+      char_hair: "dark_swoop",
+      char_pose: "holding_item",
+      char_outfit: "office_shirt",
+      char_prop: "coffee_mug",
+      curve_preset: "pico",
+      camera_motion: "zoom_in",
+    },
+    {
+      narration_text: "No primeiro dia, ninguém acreditou no aviso da porta.",
+      duration_seconds: 1.4,
+      scene_3d_id: "corporate_hall_3d",
+      char_head: "head_cream",
+      char_expression: "suspicious",
+      char_hair: "dark_swoop",
+      char_pose: "idle",
+      char_outfit: "office_shirt",
+      char_prop: "none",
+      curve_preset: "arranque_tardio",
+      camera_motion: "pan_left",
+    },
+    {
+      narration_text: "Bastou um gole e o escritório inteiro virou o paraíso.",
+      duration_seconds: 1.5,
+      scene_3d_id: "office_coffee_3d",
+      char_head: "head_cream",
+      char_expression: "excited",
+      char_hair: "dark_swoop",
+      char_pose: "celebrating",
+      char_outfit: "office_shirt",
+      char_prop: "coffee_mug",
+      curve_preset: "geo_all_day",
+      camera_motion: "pop_center",
+    },
+  ];
+
+  // Tab switching
+  document.querySelectorAll("#main-tabs .tab-btn").forEach((btn) => {
+    btn.onclick = () => {
+      const target = btn.dataset.tab;
+      document.querySelectorAll("#main-tabs .tab-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById(`tab-${target}`).classList.add("active");
+    };
+  });
+
+  async function loadHealth() {
+    const res = await fetch("/health");
+    const h = await res.json();
+    const engPill = document.getElementById("pill-engine");
+    if (engPill) {
+      engPill.textContent = h.engine === "rust-axum" ? "Rust: Axum" : "Python: FastAPI";
+      engPill.className = "pill ok";
+    }
+
+    const apiPill = document.getElementById("pill-api");
+    apiPill.textContent = h.google_api_configured ? "Google API: OK" : "Google API: Sem Chave";
+    apiPill.className = "pill " + (h.google_api_configured ? "ok" : "warn");
+
+    const blPill = document.getElementById("pill-blender");
+    blPill.textContent = h.blender_available ? "Blender 5.3: OK" : "Blender: Não encontrado";
+    blPill.className = "pill " + (h.blender_available ? "ok" : "warn");
+
+    const ffPill = document.getElementById("pill-ffmpeg");
+    ffPill.textContent = h.ffmpeg_available ? "FFmpeg: OK" : "FFmpeg: Ausente";
+    ffPill.className = "pill " + (h.ffmpeg_available ? "ok" : "warn");
+
+    await loadKaggleHealth();
+  }
+
+  async function loadKaggleHealth() {
+    const kPill = document.getElementById("pill-kaggle");
+    const kText = document.getElementById("kaggle-status-text");
+    try {
+      const res = await fetch("/api/v1/kaggle/health");
+      const k = await res.json();
+      if (!k.configured) {
+        if (kPill) { kPill.textContent = "Kaggle GPU: Aguardando URL"; kPill.className = "pill warn"; }
+        if (kText) kText.textContent = "KAGGLE_WORKER_URL ainda não configurada no .env. Assim que o kernel jonatasoliveira1983/instatikyou-gpu-worker gerar o link trycloudflare.com, adicione ao .env e reinicie.";
+      } else if (k.reachable) {
+        const gpus = k.worker?.gpus ?? "?";
+        if (kPill) { kPill.textContent = `Kaggle GPU: Online (${gpus} GPU)`; kPill.className = "pill ok"; }
+        if (kText) kText.textContent = `Worker conectado! GPUs ativas: ${gpus} | Modelo carregado: ${k.worker?.active_model || "nenhum (sob demanda)"}`;
+      } else {
+        if (kPill) { kPill.textContent = "Kaggle GPU: Offline"; kPill.className = "pill warn"; }
+        if (kText) kText.textContent = `URL configurada, mas o worker não respondeu (${k.error || k.status_code || "offline"}).`;
+      }
+    } catch {
+      if (kPill) { kPill.textContent = "Kaggle GPU: Erro"; kPill.className = "pill warn"; }
+    }
+  }
+
+  async function loadProjects() {
+    const res = await fetch("/api/v1/projects");
+    const data = await res.json();
+    const grid = document.getElementById("projects-grid");
+    grid.innerHTML = "";
+    const projects = data.projects || [];
+    if (!projects.length) {
+      grid.innerHTML = `<div class="card"><p class="muted">Nenhum vídeo criado ainda. Vá na aba <strong>Criar Vídeo</strong> para produzir o primeiro!</p></div>`;
+      return;
+    }
+
+    let hasRendering = false;
+    projects.forEach((p) => {
+      if (p.status === "rendering") hasRendering = true;
+      const card = document.createElement("div");
+      card.className = "project-card";
+
+      const mediaHtml = p.video_url && p.status === "completed"
+        ? `<div class="video-frame"><video src="${p.video_url}?t=${Date.now()}" controls playsinline></video></div>`
+        : `<div class="video-frame"><span class="muted">${p.status === "rendering" ? "Renderizando 9:16..." : p.status === "failed" ? (p.error_message || "Falha no render") : "Aguardando render"}</span></div>`;
+
+      card.innerHTML = `
+        <div class="project-top">
+          <div class="project-title">${p.title}</div>
+          <span class="badge ${p.status}">${p.status}</span>
+        </div>
+        <div class="muted">${p.scenes.length} cenas • Voz: ${p.voice_name} • ${p.duration_seconds || 0}s</div>
+        ${mediaHtml}
+        <div class="project-actions">
+          ${p.video_url && p.status === "completed" ? `<a class="btn btn-gold btn-sm" href="${p.video_url}" download>Baixar MP4</a>` : ""}
+          <button class="btn btn-outline btn-sm btn-rerender">Renderizar</button>
+          <button class="btn btn-danger btn-sm btn-del">Excluir</button>
+        </div>
+      `;
+
+      card.querySelector(".btn-rerender").onclick = async () => {
+        await fetch(`/api/v1/projects/${p.id}/render`, { method: "POST" });
+        window.showToast("Renderização iniciada!");
+        loadProjects();
+      };
+      card.querySelector(".btn-del").onclick = async () => {
+        await fetch(`/api/v1/projects/${p.id}`, { method: "DELETE" });
+        window.showToast("Projeto excluído.");
+        loadProjects();
+      };
+
+      grid.appendChild(card);
+    });
+
+    if (hasRendering) setTimeout(loadProjects, 3500);
+  }
+
+  async function loadVoices() {
+    const res = await fetch("/api/v1/tts/voices");
+    const data = await res.json();
+    const sel = document.getElementById("voice-select");
+    sel.innerHTML = "";
+    (data.voices || []).forEach((v) => {
+      const opt = document.createElement("option");
+      opt.value = v.id;
+      opt.textContent = v.label;
+      sel.appendChild(opt);
+    });
+  }
+
+  function optionList(items, selected) {
+    return items.map((it) => `<option value="${it.id || it.slug}" ${(it.id || it.slug) === selected ? "selected" : ""}>${it.name}</option>`).join("");
+  }
+
+  function renderTimeline() {
+    if (!libraryManifest) return;
+    const container = document.getElementById("scenes-timeline");
+    container.innerHTML = "";
+    timelineScenes.forEach((sc, idx) => {
+      const card = document.createElement("div");
+      card.className = "scene-card";
+      card.innerHTML = `
+        <div class="scene-card-head">
+          <span>Cena ${idx + 1}</span>
+          <button class="btn btn-danger btn-sm btn-rm-scene">Remover</button>
+        </div>
+        <label>Narração / Legenda
+          <textarea rows="2" class="sc-text">${sc.narration_text}</textarea>
+        </label>
+        <div class="scene-row-2">
+          <label>Cenário 3D
+            <select class="sc-3d">${optionList(libraryManifest.scenes_3d, sc.scene_3d_id)}</select>
+          </label>
+          <label>Expressão 2D
+            <select class="sc-expr">${optionList(libraryManifest.expressions, sc.char_expression)}</select>
+          </label>
+        </div>
+        <div class="scene-row-2">
+          <label>Pose
+            <select class="sc-pose">${optionList(libraryManifest.poses || [], sc.char_pose || "holding_item")}</select>
+          </label>
+          <label>Objeto (Prop)
+            <select class="sc-prop">${optionList(libraryManifest.props || [], sc.char_prop || "none")}</select>
+          </label>
+        </div>
+        <div class="scene-row-2">
+          <label>Curva de Movimento
+            <select class="sc-curve">${optionList(curvePresets, sc.curve_preset)}</select>
+          </label>
+          <label>Câmera
+            <select class="sc-cam">
+              ${["zoom_in", "zoom_out", "pan_left", "pan_right", "pop_center"].map((m) => `<option value="${m}" ${m === sc.camera_motion ? "selected" : ""}>${m}</option>`).join("")}
+            </select>
+          </label>
+        </div>
+      `;
+
+      card.querySelector(".sc-text").oninput = (e) => { sc.narration_text = e.target.value; };
+      card.querySelector(".sc-3d").onchange = (e) => { sc.scene_3d_id = e.target.value; };
+      card.querySelector(".sc-expr").onchange = (e) => { sc.char_expression = e.target.value; };
+      card.querySelector(".sc-pose").onchange = (e) => { sc.char_pose = e.target.value; };
+      card.querySelector(".sc-prop").onchange = (e) => { sc.char_prop = e.target.value; };
+      card.querySelector(".sc-curve").onchange = (e) => { sc.curve_preset = e.target.value; };
+      card.querySelector(".sc-cam").onchange = (e) => { sc.camera_motion = e.target.value; };
+      card.querySelector(".btn-rm-scene").onclick = () => {
+        if (timelineScenes.length <= 1) return;
+        timelineScenes.splice(idx, 1);
+        renderTimeline();
+      };
+
+      container.appendChild(card);
+    });
+  }
+
+  document.getElementById("btn-refresh-projects").onclick = loadProjects;
+  document.getElementById("btn-add-scene").onclick = () => {
+    timelineScenes.push({
+      narration_text: "Nova cena de impacto...",
+      duration_seconds: 1.4,
+      scene_3d_id: "office_coffee_3d",
+      char_head: "head_cream",
+      char_expression: "shocked",
+      char_hair: "dark_swoop",
+      char_outfit: "office_shirt",
+      char_prop: "none",
+      curve_preset: "pico",
+      camera_motion: "zoom_in",
+    });
+    renderTimeline();
+  };
+
+  document.getElementById("btn-test-voice").onclick = async () => {
+    const voice = document.getElementById("voice-select").value;
+    const text = timelineScenes[0]?.narration_text || "Teste de voz profissional para o InstaTikYou.";
+    window.showToast("Gerando voz com Gemini TTS...");
+    const res = await fetch("/api/v1/tts/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, voice_name: voice }),
+    });
+    if (!res.ok) {
+      const err = await res.json();
+      return window.showToast(err.detail || "Erro ao gerar áudio.");
+    }
+    const data = await res.json();
+    const audio = document.getElementById("voice-test-audio");
+    audio.src = data.audio_url;
+    audio.classList.remove("hidden");
+    audio.play();
+    window.showToast(`Áudio gerado (${data.duration_seconds}s)!`);
+  };
+
+  document.getElementById("btn-gen-script").onclick = async () => {
+    const topic = document.getElementById("script-topic").value.trim();
+    if (!topic) return window.showToast("Digite um tema para gerar o roteiro.");
+    window.showToast("Gerando roteiro em cenas curtas com Gemini...");
+    const res = await fetch("/api/v1/tts/script", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ topic, target_scenes: 8 }),
+    });
+    if (!res.ok) {
+      const err = await res.json();
+      return window.showToast(err.detail || "Erro ao gerar roteiro.");
+    }
+    const data = await res.json();
+    document.getElementById("project-title").value = data.title || topic;
+    timelineScenes = (data.scenes || []).map((s) => ({
+      narration_text: s.narration_text || "",
+      duration_seconds: 1.4,
+      scene_3d_id: s.scene_3d_id || "office_coffee_3d",
+      char_head: "head_cream",
+      char_expression: s.char_expression || "surprised",
+      char_hair: "dark_swoop",
+      char_outfit: "office_shirt",
+      char_prop: "none",
+      curve_preset: s.curve_preset || "pico",
+      camera_motion: s.camera_motion || "zoom_in",
+    }));
+    renderTimeline();
+    window.showToast(`Roteiro criado com ${timelineScenes.length} cenas!`);
+  };
+
+  document.getElementById("btn-create-render").onclick = async () => {
+    const title = document.getElementById("project-title").value.trim() || "Vídeo InstaTikYou";
+    const voice = document.getElementById("voice-select").value;
+    const bgmId = document.getElementById("bgm-select").value || "bgm-carefree";
+    const createRes = await fetch("/api/v1/projects", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, voice_name: voice, bgm_id: bgmId, scenes: timelineScenes }),
+    });
+    if (!createRes.ok) return window.showToast("Erro ao criar projeto.");
+    const proj = await createRes.json();
+    await fetch(`/api/v1/projects/${proj.id}/render`, { method: "POST" });
+    window.showToast("Renderização iniciada! Acompanhe na aba Resultados.");
+    document.querySelector('[data-tab="results"]').click();
+    loadProjects();
+  };
+
+  document.getElementById("btn-kaggle-check")?.addEventListener("click", async () => {
+    await loadKaggleHealth();
+    window.showToast("Status do Kaggle atualizado.");
+  });
+
+  document.getElementById("btn-kaggle-video")?.addEventListener("click", async () => {
+    const prompt = document.getElementById("kaggle-video-prompt").value.trim();
+    const model = document.getElementById("kaggle-video-model").value;
+    if (!prompt) return window.showToast("Digite um prompt para gerar o vídeo.");
+    window.showToast(`Gerando vídeo na GPU Kaggle (${model})...`);
+    const res = await fetch("/api/v1/kaggle/video", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt, model }),
+    });
+    const data = await res.json();
+    if (!res.ok) return window.showToast(data.detail || "Erro ao gerar vídeo no Kaggle.");
+    const vid = document.getElementById("kaggle-video-preview");
+    vid.src = data.video_url;
+    vid.classList.remove("hidden");
+    window.showToast("Clipe MP4 gerado na GPU Kaggle!");
+  });
+
+  document.getElementById("btn-kaggle-llm")?.addEventListener("click", async () => {
+    const prompt = document.getElementById("kaggle-llm-prompt").value.trim();
+    if (!prompt) return window.showToast("Digite um prompt para o Qwen3.");
+    const out = document.getElementById("kaggle-llm-output");
+    out.textContent = "Processando no Qwen3-Coder-30B (Kaggle)...";
+    const res = await fetch("/api/v1/kaggle/llm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      out.textContent = data.detail || "Erro ao chamar Kaggle LLM.";
+      return;
+    }
+    out.textContent = data.text || JSON.stringify(data, null, 2);
+  });
+
+  (async () => {
+    await loadHealth();
+    libraryManifest = await window.CharacterBuilder.load();
+    const bgmSel = document.getElementById("bgm-select");
+    bgmSel.innerHTML = (libraryManifest.bgm || []).map((b) => `<option value="${b.id}">${b.name}</option>`).join("");
+    curvePresets = await window.CurvesEditor.load();
+    await loadVoices();
+    renderTimeline();
+    await loadProjects();
+  })();
+})();

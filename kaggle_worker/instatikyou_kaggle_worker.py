@@ -1,0 +1,267 @@
+"""
+InstaTikYou Kaggle GPU Worker (Sem ComfyUI)
+Roda no Kaggle (2x T4 32GB VRAM / Internet ON) usando /tmp para cache de modelos.
+Expõe FastAPI + Cloudflare Tunnel com:
+  - GET  /health
+  - POST /video  (Wan-AI/Wan2.1-T2V-1.3B-Diffusers ou Lightricks/LTX-Video)
+  - POST /tts    (Kokoro-82M / VoiceStudio fallback)
+  - POST /llm    (Qwen/Qwen3-Coder-30B-A3B-Instruct GGUF Q4_K_M ou Qwen2.5-7B)
+"""
+
+import gc
+import io
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+import wave
+from pathlib import Path
+
+os.environ.setdefault("HF_HOME", "/tmp/hf_cache")
+os.environ.setdefault("TORCH_HOME", "/tmp/torch_cache")
+os.environ.setdefault("PIP_CACHE_DIR", "/tmp/pip_cache")
+
+# ---------------------------------------------------------------------------
+# 1. Instalar dependências no /tmp (execute uma vez por sessão no Kaggle)
+# ---------------------------------------------------------------------------
+def install_dependencies():
+    pkgs = [
+        "fastapi",
+        "uvicorn",
+        "diffusers>=0.32.2",
+        "transformers>=4.49.0",
+        "accelerate>=1.2.0",
+        "ftfy",
+        "imageio",
+        "imageio-ffmpeg",
+        "huggingface_hub",
+        "kokoro>=0.9.2",
+        "soundfile",
+        "llama-cpp-python",
+    ]
+    subprocess.check_call(["pip", "install", "-q", *pkgs])
+
+    cf_bin = Path("/tmp/cloudflared")
+    if not cf_bin.exists():
+        urllib.request.urlretrieve(
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+            str(cf_bin),
+        )
+        cf_bin.chmod(0o755)
+
+
+# ---------------------------------------------------------------------------
+# 2. Gerenciador de VRAM sob demanda (evita OOM entre Vídeo / Voz / LLM)
+# ---------------------------------------------------------------------------
+class ModelSlot:
+    def __init__(self):
+        self.active_name = None
+        self.active_obj = None
+        self.lock = threading.Lock()
+
+    def clear(self):
+        import torch
+
+        if self.active_obj is not None:
+            del self.active_obj
+            self.active_obj = None
+            self.active_name = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def load(self, name: str, loader_fn):
+        with self.lock:
+            if self.active_name == name and self.active_obj is not None:
+                return self.active_obj
+            self.clear()
+            self.active_obj = loader_fn()
+            self.active_name = name
+            return self.active_obj
+
+
+# ---------------------------------------------------------------------------
+# 3. Servidor FastAPI
+# ---------------------------------------------------------------------------
+def create_app():
+    import numpy as np
+    import soundfile as sf
+    import torch
+    from fastapi import FastAPI, HTTPException
+    from fastapi.responses import Response
+    from pydantic import BaseModel
+
+    app = FastAPI(title="InstaTikYou Kaggle GPU Worker")
+    slot = ModelSlot()
+
+    class VideoReq(BaseModel):
+        prompt: str
+        model: str = "wan2.1"  # "wan2.1" ou "ltx"
+        num_frames: int = 33
+        width: int = 480
+        height: int = 832
+
+    class TtsReq(BaseModel):
+        text: str
+        voice: str = "pf_dora"
+        language: str = "pt"
+
+    class LlmReq(BaseModel):
+        prompt: str
+        max_tokens: int = 1024
+
+    @app.get("/health")
+    def health():
+        gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        return {
+            "status": "ok",
+            "gpus": gpus,
+            "active_model": slot.active_name,
+        }
+
+    @app.post("/video")
+    def generate_video(req: VideoReq):
+        from diffusers.utils import export_to_video
+
+        if req.model == "ltx":
+            def _load_ltx():
+                from diffusers import LTXPipeline
+
+                pipe = LTXPipeline.from_pretrained(
+                    "Lightricks/LTX-Video",
+                    torch_dtype=torch.bfloat16,
+                    cache_dir="/tmp/hf_cache",
+                )
+                pipe.enable_model_cpu_offload()
+                return pipe
+
+            pipe = slot.load("ltx", _load_ltx)
+            video = pipe(
+                prompt=req.prompt,
+                width=req.width,
+                height=req.height,
+                num_frames=req.num_frames,
+                num_inference_steps=25,
+            ).frames[0]
+            fps = 24
+        else:
+            def _load_wan():
+                from diffusers import AutoencoderKLWan, WanPipeline
+
+                model_id = "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+                vae = AutoencoderKLWan.from_pretrained(
+                    model_id, subfolder="vae", torch_dtype=torch.float32, cache_dir="/tmp/hf_cache"
+                )
+                pipe = WanPipeline.from_pretrained(
+                    model_id, vae=vae, torch_dtype=torch.bfloat16, cache_dir="/tmp/hf_cache"
+                )
+                pipe.enable_model_cpu_offload()
+                return pipe
+
+            pipe = slot.load("wan2.1", _load_wan)
+            video = pipe(
+                prompt=req.prompt,
+                height=req.height,
+                width=req.width,
+                num_frames=req.num_frames,
+                guidance_scale=5.0,
+            ).frames[0]
+            fps = 15
+
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
+            out_path = tmp.name
+        export_to_video(video, out_path, fps=fps)
+        data = Path(out_path).read_bytes()
+        Path(out_path).unlink(missing_ok=True)
+        return Response(content=data, media_type="video/mp4")
+
+    @app.post("/tts")
+    def generate_tts(req: TtsReq):
+        def _load_kokoro():
+            from kokoro import KPipeline
+
+            return KPipeline(lang_code="p")  # 'p' = Português
+
+        try:
+            pipeline = slot.load("kokoro_pt", _load_kokoro)
+            voice_id = req.voice if req.voice.startswith(("pf_", "pm_")) else "pf_dora"
+            chunks = []
+            for _, _, audio in pipeline(req.text, voice=voice_id, speed=1.05):
+                chunks.append(audio)
+            if not chunks:
+                raise RuntimeError("Nenhum áudio gerado pelo Kokoro.")
+            full_audio = np.concatenate(chunks)
+            buf = io.BytesIO()
+            sf.write(buf, full_audio, 24000, format="WAV", subtype="PCM_16")
+            return Response(content=buf.getvalue(), media_type="audio/wav")
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/llm")
+    def generate_llm(req: LlmReq):
+        def _load_qwen():
+            from huggingface_hub import hf_hub_download
+            from llama_cpp import Llama
+
+            # Qwen3-Coder-30B-A3B-Instruct quantizado Q4_K_M (~18 GB, cabe nas 2x T4 = 32 GB)
+            gguf_path = hf_hub_download(
+                repo_id="unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+                filename="Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
+                cache_dir="/tmp/hf_cache",
+            )
+            return Llama(
+                model_path=gguf_path,
+                n_gpu_layers=-1,
+                n_ctx=8192,
+                verbose=False,
+            )
+
+        llm = slot.load("qwen3_coder_30b_q4", _load_qwen)
+        out = llm.create_chat_completion(
+            messages=[{"role": "user", "content": req.prompt}],
+            max_tokens=req.max_tokens,
+            temperature=0.6,
+        )
+        text = out["choices"][0]["message"]["content"]
+        return {"text": text, "model": "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M"}
+
+    return app
+
+
+def start_worker_with_cloudflare(port: int = 8188):
+    import uvicorn
+
+    app = create_app()
+    server_thread = threading.Thread(
+        target=uvicorn.run,
+        args=(app,),
+        kwargs={"host": "127.0.0.1", "port": port, "log_level": "info"},
+        daemon=True,
+    )
+    server_thread.start()
+    time.sleep(2)
+
+    proc = subprocess.Popen(
+        ["/tmp/cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    for line in proc.stdout:
+        print(line, end="")
+        match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
+        if match:
+            url = match.group(0)
+            Path("/kaggle/working/tunnel_url.txt").write_text(url, encoding="utf-8")
+            print("\n" + "=" * 60)
+            print("COPIE ESTA URL PARA KAGGLE_WORKER_URL NO .env DO INSTATIKYOU:")
+            print(url)
+            print("=" * 60 + "\n", flush=True)
+
+
+if __name__ == "__main__":
+    install_dependencies()
+    start_worker_with_cloudflare()

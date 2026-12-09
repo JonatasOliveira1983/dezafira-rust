@@ -1,0 +1,1 @@
+"""InstaTikYou Backend Application."""
