@@ -176,6 +176,11 @@ const SCHEMA_STATEMENTS: &[&str] = &[
         scheduled_at VARCHAR(60) DEFAULT '',
         created_at DATETIME
     )",
+    "CREATE TABLE IF NOT EXISTS app_settings (
+        key VARCHAR(120) PRIMARY KEY,
+        value TEXT DEFAULT '',
+        updated_at DATETIME
+    )",
 ];
 
 fn hrana_text(s: &str) -> Value {
@@ -974,5 +979,34 @@ impl DbPool {
         )
         .map_err(|e| e.to_string())?;
         Ok(conn.last_insert_rowid())
+    }
+
+    pub async fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
+        let sql = "SELECT value FROM app_settings WHERE key = ?1";
+        if let Some(ref turso) = self.turso {
+            let res = turso.exec(sql, vec![hrana_text(key)]).await?;
+            let rows = res["rows"].as_array().cloned().unwrap_or_default();
+            return Ok(rows.into_iter().next().map(|r| cell_str(&r[0])));
+        }
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        conn.query_row(sql, params![key], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let sql = "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at";
+        if let Some(ref turso) = self.turso {
+            turso
+                .exec(sql, vec![hrana_text(key), hrana_text(value), hrana_text(&now)])
+                .await?;
+            return Ok(());
+        }
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        conn.execute(sql, params![key, value, now])
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }

@@ -19,6 +19,8 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::RwLock;
 use tower_http::{cors::CorsLayer, services::ServeDir};
 
 use config::Settings;
@@ -35,6 +37,18 @@ use tts::{generate_viral_script, generate_voice_audio, GEMINI_VOICES};
 struct AppState {
     settings: Settings,
     db: DbPool,
+    kaggle_url: Arc<RwLock<String>>,
+}
+
+impl AppState {
+    async fn effective_settings(&self) -> Settings {
+        let mut s = self.settings.clone();
+        let url = self.kaggle_url.read().await.clone();
+        if !url.is_empty() {
+            s.kaggle_worker_url = url;
+        }
+        s
+    }
 }
 
 type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
@@ -55,9 +69,21 @@ async fn main() {
     if db.is_turso() {
         println!("Banco de dados conectado ao Turso (libSQL).");
     }
+
+    let initial_kaggle_url = if !settings.kaggle_worker_url.is_empty() {
+        settings.kaggle_worker_url.clone()
+    } else {
+        db.get_setting("kaggle_worker_url")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    };
+
     let state = AppState {
         settings: settings.clone(),
         db,
+        kaggle_url: Arc::new(RwLock::new(initial_kaggle_url)),
     };
 
     let api_v1 = Router::new()
@@ -72,6 +98,7 @@ async fn main() {
         .route("/projects/{project_id}/render", post(render_project))
         .route("/projects/{project_id}", delete(delete_project))
         .route("/kaggle/health", get(kaggle_health))
+        .route("/kaggle/register", post(kaggle_register))
         .route("/kaggle/video", post(kaggle_video))
         .route("/kaggle/llm", post(kaggle_llm))
         .route("/traffic/optimize", post(optimize_traffic))
@@ -113,19 +140,20 @@ async fn studio_home(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn healthcheck(State(state): State<AppState>) -> Json<Value> {
-    let blender_ok = std::path::Path::new(&state.settings.blender_path).exists();
-    let ffmpeg_ok = resolve_ffmpeg_executable(&state.settings).is_ok();
+    let eff = state.effective_settings().await;
+    let blender_ok = std::path::Path::new(&eff.blender_path).exists();
+    let ffmpeg_ok = resolve_ffmpeg_executable(&eff).is_ok();
     Json(json!({
         "status": "healthy",
         "engine": "rust-axum",
-        "project": state.settings.project_name,
+        "project": eff.project_name,
         "blender_available": blender_ok,
         "ffmpeg_available": ffmpeg_ok,
-        "google_api_configured": !state.settings.google_api_key.is_empty(),
-        "kaggle_worker_configured": !state.settings.kaggle_worker_url.is_empty(),
+        "google_api_configured": !eff.google_api_key.is_empty(),
+        "kaggle_worker_configured": !eff.kaggle_worker_url.is_empty(),
         "turso_configured": state.db.is_turso(),
-        "r2_configured": !state.settings.r2_endpoint.is_empty(),
-        "postiz_configured": !state.settings.postiz_api_url.is_empty(),
+        "r2_configured": !eff.r2_endpoint.is_empty(),
+        "postiz_configured": !eff.postiz_api_url.is_empty(),
     }))
 }
 
@@ -300,8 +328,9 @@ async fn synthesize_voice(
     State(state): State<AppState>,
     Json(body): Json<TtsGenerateRequest>,
 ) -> ApiResult<Json<Value>> {
+    let eff = state.effective_settings().await;
     let res = generate_voice_audio(
-        &state.settings,
+        &eff,
         &body.text,
         &body.voice_name,
         &body.voice_style,
@@ -317,9 +346,10 @@ async fn build_script(
     State(state): State<AppState>,
     Json(body): Json<ScriptGenerateRequest>,
 ) -> ApiResult<Json<Value>> {
+    let eff = state.effective_settings().await;
     let scene_ids: Vec<&str> = SCENES_3D_META.iter().map(|(id, _, _, _)| *id).collect();
     let res = generate_viral_script(
-        &state.settings,
+        &eff,
         &body.topic,
         EXPRESSIONS_LIST,
         &scene_ids,
@@ -448,8 +478,9 @@ async fn execute_render_job(state: AppState, project_id: i64) {
                 .collect::<Vec<_>>()
                 .join(" ");
 
+            let eff = state.effective_settings().await;
             let tts_res = generate_voice_audio(
-                &state.settings,
+                &eff,
                 &full_text,
                 &project.voice_name,
                 &project.voice_style,
@@ -564,14 +595,41 @@ async fn delete_project(
 }
 
 async fn kaggle_health(State(state): State<AppState>) -> Json<Value> {
-    Json(check_kaggle_health(&state.settings).await)
+    let eff = state.effective_settings().await;
+    Json(check_kaggle_health(&eff).await)
+}
+
+#[derive(Deserialize)]
+struct KaggleRegisterRequest {
+    url: String,
+}
+
+async fn kaggle_register(
+    State(state): State<AppState>,
+    Json(body): Json<KaggleRegisterRequest>,
+) -> ApiResult<Json<Value>> {
+    let clean = body.url.trim().trim_end_matches('/').to_string();
+    if !(clean.starts_with("https://") || clean.starts_with("http://")) {
+        return Err(api_err(StatusCode::BAD_REQUEST, "URL inválida para o Kaggle Worker."));
+    }
+    state
+        .db
+        .set_setting("kaggle_worker_url", &clean)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    {
+        let mut guard = state.kaggle_url.write().await;
+        *guard = clean.clone();
+    }
+    Ok(Json(json!({ "ok": true, "kaggle_worker_url": clean })))
 }
 
 async fn kaggle_video(
     State(state): State<AppState>,
     Json(body): Json<KaggleVideoRequest>,
 ) -> ApiResult<Json<Value>> {
-    let (path, url) = generate_video_kaggle(&state.settings, &body)
+    let eff = state.effective_settings().await;
+    let (path, url) = generate_video_kaggle(&eff, &body)
         .await
         .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
     Ok(Json(json!({
@@ -585,7 +643,8 @@ async fn kaggle_llm(
     State(state): State<AppState>,
     Json(body): Json<KaggleLlmRequest>,
 ) -> ApiResult<Json<Value>> {
-    let res = generate_llm_kaggle(&state.settings, &body)
+    let eff = state.effective_settings().await;
+    let res = generate_llm_kaggle(&eff, &body)
         .await
         .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
     Ok(Json(res))

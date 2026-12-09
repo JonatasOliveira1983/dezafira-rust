@@ -249,22 +249,28 @@ def start_worker_with_cloudflare(port: int = 8188):
     server_thread.start()
     time.sleep(2)
 
-    proc = subprocess.Popen(
-        ["/tmp/cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    for line in proc.stdout:
-        print(line, end="")
-        match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
-        if match:
-            url = match.group(0)
-            Path("/kaggle/working/tunnel_url.txt").write_text(url, encoding="utf-8")
-            print("\n" + "=" * 60)
-            print("COPIE ESTA URL PARA KAGGLE_WORKER_URL NO .env DO INSTATIKYOU:")
-            print(url)
-            print("=" * 60 + "\n", flush=True)
+    subprocess.Popen(["/tmp/cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}", "--logfile", "/tmp/cf.log"])
+    for _ in range(20):
+        time.sleep(1)
+        if Path("/tmp/cf.log").exists():
+            m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", Path("/tmp/cf.log").read_text())
+            if m:
+                url = m.group(0)
+                Path("/kaggle/working/tunnel_url.txt").write_text(url, encoding="utf-8")
+                target_api = os.environ.get("DESAFIRA_PUBLIC_URL", "https://dezafira.com.br").rstrip("/")
+                try:
+                    import json as _json
+                    req = urllib.request.Request(
+                        f"{target_api}/api/v1/kaggle/register",
+                        data=_json.dumps({"url": url}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    urllib.request.urlopen(req, timeout=15)
+                    print(f"\n[OK] URL registrada automaticamente em {target_api}: {url}", flush=True)
+                except Exception as exc:
+                    print(f"\n[aviso] Falha ao auto-registrar em {target_api}: {exc}\nURL: {url}", flush=True)
+                return
 
 
 if __name__ == "__main__":
