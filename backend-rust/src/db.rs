@@ -1,12 +1,24 @@
 use chrono::Utc;
+use reqwest::Client;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::config::Settings;
+
+#[derive(Clone)]
+pub struct TursoClient {
+    pipeline_url: String,
+    auth_token: String,
+    http: Client,
+}
+
 #[derive(Clone)]
 pub struct DbPool {
-    conn: Arc<Mutex<Connection>>,
+    local: Option<Arc<Mutex<Connection>>>,
+    turso: Option<TursoClient>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -108,119 +120,292 @@ fn default_prop() -> String { "none".to_string() }
 fn default_curve() -> String { "pico".to_string() }
 fn default_camera() -> String { "zoom_in".to_string() }
 
+const SCHEMA_STATEMENTS: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS video_projects (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title VARCHAR(200) NOT NULL,
+        style VARCHAR(80) DEFAULT 'rick-clips-2d3d',
+        status VARCHAR(40) DEFAULT 'draft',
+        voice_name VARCHAR(60) DEFAULT 'Charon',
+        voice_style VARCHAR(200) DEFAULT 'Narrador rápido de suspense, tom envolvente de storytelling',
+        bgm_id VARCHAR(80) DEFAULT 'bgm-carefree',
+        script_text TEXT DEFAULT '',
+        output_video_path VARCHAR(500) DEFAULT '',
+        duration_seconds FLOAT DEFAULT 0.0,
+        error_message TEXT DEFAULT '',
+        created_at DATETIME,
+        updated_at DATETIME
+    )",
+    "CREATE TABLE IF NOT EXISTS video_scenes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER REFERENCES video_projects(id) ON DELETE CASCADE,
+        order_index INTEGER DEFAULT 0,
+        narration_text TEXT DEFAULT '',
+        duration_seconds FLOAT DEFAULT 1.4,
+        scene_3d_id VARCHAR(100) DEFAULT 'office_coffee_3d',
+        char_head VARCHAR(100) DEFAULT 'head_cream',
+        char_expression VARCHAR(100) DEFAULT 'surprised',
+        char_hair VARCHAR(100) DEFAULT 'dark_swoop',
+        char_pose VARCHAR(100) DEFAULT 'holding_item',
+        char_outfit VARCHAR(100) DEFAULT 'office_shirt',
+        char_prop VARCHAR(100) DEFAULT 'none',
+        curve_preset VARCHAR(80) DEFAULT 'pico',
+        camera_motion VARCHAR(60) DEFAULT 'zoom_in',
+        audio_path VARCHAR(500) DEFAULT ''
+    )",
+    "CREATE TABLE IF NOT EXISTS curve_presets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        slug VARCHAR(80) UNIQUE,
+        name VARCHAR(120) NOT NULL,
+        description VARCHAR(300) DEFAULT '',
+        p1x FLOAT DEFAULT 0.16,
+        p1y FLOAT DEFAULT 1.0,
+        p2x FLOAT DEFAULT 0.3,
+        p2y FLOAT DEFAULT 1.0,
+        graph_mode VARCHAR(20) DEFAULT 'speed',
+        created_at DATETIME
+    )",
+    "CREATE TABLE IF NOT EXISTS traffic_campaigns (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER,
+        seo_title VARCHAR(250) NOT NULL,
+        description TEXT DEFAULT '',
+        hashtags TEXT DEFAULT '',
+        platforms VARCHAR(200) DEFAULT 'youtube_shorts,tiktok,instagram_reels',
+        status VARCHAR(40) DEFAULT 'queued',
+        scheduled_at VARCHAR(60) DEFAULT '',
+        created_at DATETIME
+    )",
+];
+
+fn hrana_text(s: &str) -> Value {
+    json!({ "type": "text", "value": s })
+}
+fn hrana_int(i: i64) -> Value {
+    json!({ "type": "integer", "value": i.to_string() })
+}
+fn hrana_float(f: f64) -> Value {
+    json!({ "type": "float", "value": f })
+}
+fn hrana_opt_int(opt: Option<i64>) -> Value {
+    match opt {
+        Some(i) => hrana_int(i),
+        None => json!({ "type": "null" }),
+    }
+}
+
+fn cell_str(cell: &Value) -> String {
+    match cell["type"].as_str() {
+        Some("null") | None => String::new(),
+        Some("integer") => cell["value"].as_str().unwrap_or("").to_string(),
+        Some("float") => cell["value"].as_f64().map(|v| v.to_string()).unwrap_or_default(),
+        _ => cell["value"].as_str().unwrap_or("").to_string(),
+    }
+}
+
+fn cell_i64(cell: &Value) -> i64 {
+    if let Some(s) = cell["value"].as_str() {
+        s.parse::<i64>().unwrap_or(0)
+    } else {
+        cell["value"].as_i64().unwrap_or(0)
+    }
+}
+
+fn cell_opt_i64(cell: &Value) -> Option<i64> {
+    if cell["type"].as_str() == Some("null") {
+        None
+    } else {
+        Some(cell_i64(cell))
+    }
+}
+
+fn cell_f64(cell: &Value) -> f64 {
+    if let Some(f) = cell["value"].as_f64() {
+        f
+    } else if let Some(s) = cell["value"].as_str() {
+        s.parse::<f64>().unwrap_or(0.0)
+    } else {
+        0.0
+    }
+}
+
+impl TursoClient {
+    fn from_settings(settings: &Settings) -> Option<Self> {
+        if settings.turso_database_url.is_empty() || settings.turso_auth_token.is_empty() {
+            return None;
+        }
+        let base = settings
+            .turso_database_url
+            .trim()
+            .trim_end_matches('/')
+            .replacen("libsql://", "https://", 1);
+        let pipeline_url = format!("{base}/v2/pipeline");
+        let http = Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .ok()?;
+        Some(Self {
+            pipeline_url,
+            auth_token: settings.turso_auth_token.clone(),
+            http,
+        })
+    }
+
+    async fn exec(&self, sql: &str, args: Vec<Value>) -> Result<Value, String> {
+        let body = json!({
+            "requests": [
+                { "type": "execute", "stmt": { "sql": sql, "args": args } },
+                { "type": "close" }
+            ]
+        });
+        let resp = self
+            .http
+            .post(&self.pipeline_url)
+            .bearer_auth(&self.auth_token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("Erro de conexão com Turso: {e}"))?;
+
+        let status = resp.status();
+        let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(format!("Turso HTTP {status}: {val}"));
+        }
+        let first = &val["results"][0];
+        if first["type"].as_str() != Some("ok") {
+            return Err(format!("Erro SQL no Turso: {}", first["error"]));
+        }
+        Ok(first["response"]["result"].clone())
+    }
+}
+
 impl DbPool {
-    pub fn open(db_path: &Path) -> Result<Self, rusqlite::Error> {
-        if let Some(parent) = db_path.parent() {
+    pub async fn connect(settings: &Settings) -> Result<Self, String> {
+        if let Some(turso) = TursoClient::from_settings(settings) {
+            let pool = Self {
+                local: None,
+                turso: Some(turso),
+            };
+            pool.init_schema().await?;
+            return Ok(pool);
+        }
+
+        if let Some(parent) = settings.db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let conn = Connection::open(db_path)?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let conn = Connection::open(&settings.db_path).map_err(|e| e.to_string())?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .map_err(|e| e.to_string())?;
         let pool = Self {
-            conn: Arc::new(Mutex::new(conn)),
+            local: Some(Arc::new(Mutex::new(conn))),
+            turso: None,
         };
-        pool.init_schema()?;
+        pool.init_schema().await?;
         Ok(pool)
     }
 
-    fn init_schema(&self) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS video_projects (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title VARCHAR(200) NOT NULL,
-                style VARCHAR(80) DEFAULT 'rick-clips-2d3d',
-                status VARCHAR(40) DEFAULT 'draft',
-                voice_name VARCHAR(60) DEFAULT 'Charon',
-                voice_style VARCHAR(200) DEFAULT 'Narrador rápido de suspense, tom envolvente de storytelling',
-                bgm_id VARCHAR(80) DEFAULT 'bgm-carefree',
-                script_text TEXT DEFAULT '',
-                output_video_path VARCHAR(500) DEFAULT '',
-                duration_seconds FLOAT DEFAULT 0.0,
-                error_message TEXT DEFAULT '',
-                created_at DATETIME,
-                updated_at DATETIME
-            );
-            CREATE TABLE IF NOT EXISTS video_scenes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                project_id INTEGER REFERENCES video_projects(id) ON DELETE CASCADE,
-                order_index INTEGER DEFAULT 0,
-                narration_text TEXT DEFAULT '',
-                duration_seconds FLOAT DEFAULT 1.4,
-                scene_3d_id VARCHAR(100) DEFAULT 'office_coffee_3d',
-                char_head VARCHAR(100) DEFAULT 'head_cream',
-                char_expression VARCHAR(100) DEFAULT 'surprised',
-                char_hair VARCHAR(100) DEFAULT 'dark_swoop',
-                char_pose VARCHAR(100) DEFAULT 'holding_item',
-                char_outfit VARCHAR(100) DEFAULT 'office_shirt',
-                char_prop VARCHAR(100) DEFAULT 'none',
-                curve_preset VARCHAR(80) DEFAULT 'pico',
-                camera_motion VARCHAR(60) DEFAULT 'zoom_in',
-                audio_path VARCHAR(500) DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS curve_presets (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                slug VARCHAR(80) UNIQUE,
-                name VARCHAR(120) NOT NULL,
-                description VARCHAR(300) DEFAULT '',
-                p1x FLOAT DEFAULT 0.16,
-                p1y FLOAT DEFAULT 1.0,
-                p2x FLOAT DEFAULT 0.3,
-                p2y FLOAT DEFAULT 1.0,
-                graph_mode VARCHAR(20) DEFAULT 'speed',
-                created_at DATETIME
-            );
-            CREATE TABLE IF NOT EXISTS traffic_campaigns (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                project_id INTEGER,
-                seo_title VARCHAR(250) NOT NULL,
-                description TEXT DEFAULT '',
-                hashtags TEXT DEFAULT '',
-                platforms VARCHAR(200) DEFAULT 'youtube_shorts,tiktok,instagram_reels',
-                status VARCHAR(40) DEFAULT 'queued',
-                scheduled_at VARCHAR(60) DEFAULT '',
-                created_at DATETIME
-            );
-            "#,
-        )?;
+    pub fn is_turso(&self) -> bool {
+        self.turso.is_some()
+    }
+
+    async fn init_schema(&self) -> Result<(), String> {
+        if let Some(ref turso) = self.turso {
+            for stmt in SCHEMA_STATEMENTS {
+                turso.exec(stmt, vec![]).await?;
+            }
+            return Ok(());
+        }
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        for stmt in SCHEMA_STATEMENTS {
+            conn.execute_batch(stmt).map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
-    pub fn list_custom_curves(&self) -> Result<Vec<CustomCurveRecord>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT slug, name, COALESCE(description, ''), p1x, p1y, p2x, p2y, COALESCE(graph_mode, 'speed')
-             FROM curve_presets ORDER BY created_at DESC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(CustomCurveRecord {
-                slug: row.get(0)?,
-                name: row.get(1)?,
-                description: row.get(2)?,
-                p1x: row.get(3)?,
-                p1y: row.get(4)?,
-                p2x: row.get(5)?,
-                p2y: row.get(6)?,
-                graph_mode: row.get(7)?,
+    pub async fn list_custom_curves(&self) -> Result<Vec<CustomCurveRecord>, String> {
+        let sql = "SELECT slug, name, COALESCE(description, ''), p1x, p1y, p2x, p2y, COALESCE(graph_mode, 'speed')
+                   FROM curve_presets ORDER BY created_at DESC";
+        if let Some(ref turso) = self.turso {
+            let res = turso.exec(sql, vec![]).await?;
+            let rows = res["rows"].as_array().cloned().unwrap_or_default();
+            return Ok(rows
+                .into_iter()
+                .map(|r| CustomCurveRecord {
+                    slug: cell_str(&r[0]),
+                    name: cell_str(&r[1]),
+                    description: cell_str(&r[2]),
+                    p1x: cell_f64(&r[3]),
+                    p1y: cell_f64(&r[4]),
+                    p2x: cell_f64(&r[5]),
+                    p2y: cell_f64(&r[6]),
+                    graph_mode: cell_str(&r[7]),
+                })
+                .collect());
+        }
+
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(CustomCurveRecord {
+                    slug: row.get(0)?,
+                    name: row.get(1)?,
+                    description: row.get(2)?,
+                    p1x: row.get(3)?,
+                    p1y: row.get(4)?,
+                    p2x: row.get(5)?,
+                    p2y: row.get(6)?,
+                    graph_mode: row.get(7)?,
+                })
             })
-        })?;
-        rows.collect()
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
-    pub fn custom_curve_exists(&self, slug: &str) -> Result<bool, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+    pub async fn custom_curve_exists(&self, slug: &str) -> Result<bool, String> {
+        let sql = "SELECT id FROM curve_presets WHERE slug = ?1";
+        if let Some(ref turso) = self.turso {
+            let res = turso.exec(sql, vec![hrana_text(slug)]).await?;
+            let empty = res["rows"].as_array().map(|a| a.is_empty()).unwrap_or(true);
+            return Ok(!empty);
+        }
+
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
         let found: Option<i64> = conn
-            .query_row("SELECT id FROM curve_presets WHERE slug = ?1", params![slug], |r| r.get(0))
-            .optional()?;
+            .query_row(sql, params![slug], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
         Ok(found.is_some())
     }
 
-    pub fn insert_custom_curve(&self, curve: &CustomCurveRecord) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+    pub async fn insert_custom_curve(&self, curve: &CustomCurveRecord) -> Result<(), String> {
         let now = Utc::now().to_rfc3339();
+        let sql = "INSERT INTO curve_presets (slug, name, description, p1x, p1y, p2x, p2y, graph_mode, created_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+        if let Some(ref turso) = self.turso {
+            turso
+                .exec(
+                    sql,
+                    vec![
+                        hrana_text(&curve.slug),
+                        hrana_text(&curve.name),
+                        hrana_text(&curve.description),
+                        hrana_float(curve.p1x),
+                        hrana_float(curve.p1y),
+                        hrana_float(curve.p2x),
+                        hrana_float(curve.p2y),
+                        hrana_text(&curve.graph_mode),
+                        hrana_text(&now),
+                    ],
+                )
+                .await?;
+            return Ok(());
+        }
+
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
         conn.execute(
-            "INSERT INTO curve_presets (slug, name, description, p1x, p1y, p2x, p2y, graph_mode, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            sql,
             params![
                 curve.slug,
                 curve.name,
@@ -232,63 +417,196 @@ impl DbPool {
                 curve.graph_mode,
                 now
             ],
-        )?;
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    fn load_scenes_for_project(conn: &Connection, project_id: i64) -> Result<Vec<SceneRecord>, rusqlite::Error> {
-        let mut stmt = conn.prepare(
-            "SELECT id, COALESCE(order_index, 0), COALESCE(narration_text, ''), COALESCE(duration_seconds, 1.4),
-                    COALESCE(scene_3d_id, 'office_coffee_3d'), COALESCE(char_head, 'head_cream'),
-                    COALESCE(char_expression, 'surprised'), COALESCE(char_hair, 'dark_swoop'),
-                    COALESCE(char_pose, 'holding_item'), COALESCE(char_outfit, 'office_shirt'),
-                    COALESCE(char_prop, 'none'), COALESCE(curve_preset, 'pico'),
-                    COALESCE(camera_motion, 'zoom_in'), COALESCE(audio_path, '')
-             FROM video_scenes WHERE project_id = ?1 ORDER BY order_index ASC",
-        )?;
-        let rows = stmt.query_map(params![project_id], |row| {
-            let audio_path: String = row.get(13)?;
-            let audio_url = if audio_path.is_empty() {
-                String::new()
-            } else {
-                let name = Path::new(&audio_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("");
-                format!("/media/audio/{name}")
-            };
-            Ok(SceneRecord {
-                id: row.get(0)?,
-                order_index: row.get(1)?,
-                narration_text: row.get(2)?,
-                duration_seconds: row.get(3)?,
-                scene_3d_id: row.get(4)?,
-                char_head: row.get(5)?,
-                char_expression: row.get(6)?,
-                char_hair: row.get(7)?,
-                char_pose: row.get(8)?,
-                char_outfit: row.get(9)?,
-                char_prop: row.get(10)?,
-                curve_preset: row.get(11)?,
-                camera_motion: row.get(12)?,
-                audio_url,
-                audio_path,
+    async fn load_scenes_turso(turso: &TursoClient, project_id: i64) -> Result<Vec<SceneRecord>, String> {
+        let sql = "SELECT id, COALESCE(order_index, 0), COALESCE(narration_text, ''), COALESCE(duration_seconds, 1.4),
+                          COALESCE(scene_3d_id, 'office_coffee_3d'), COALESCE(char_head, 'head_cream'),
+                          COALESCE(char_expression, 'surprised'), COALESCE(char_hair, 'dark_swoop'),
+                          COALESCE(char_pose, 'holding_item'), COALESCE(char_outfit, 'office_shirt'),
+                          COALESCE(char_prop, 'none'), COALESCE(curve_preset, 'pico'),
+                          COALESCE(camera_motion, 'zoom_in'), COALESCE(audio_path, '')
+                   FROM video_scenes WHERE project_id = ?1 ORDER BY order_index ASC";
+        let res = turso.exec(sql, vec![hrana_int(project_id)]).await?;
+        let rows = res["rows"].as_array().cloned().unwrap_or_default();
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let audio_path = cell_str(&r[13]);
+                let audio_url = if audio_path.is_empty() {
+                    String::new()
+                } else {
+                    let name = Path::new(&audio_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    format!("/media/audio/{name}")
+                };
+                SceneRecord {
+                    id: cell_i64(&r[0]),
+                    order_index: cell_i64(&r[1]),
+                    narration_text: cell_str(&r[2]),
+                    duration_seconds: cell_f64(&r[3]),
+                    scene_3d_id: cell_str(&r[4]),
+                    char_head: cell_str(&r[5]),
+                    char_expression: cell_str(&r[6]),
+                    char_hair: cell_str(&r[7]),
+                    char_pose: cell_str(&r[8]),
+                    char_outfit: cell_str(&r[9]),
+                    char_prop: cell_str(&r[10]),
+                    curve_preset: cell_str(&r[11]),
+                    camera_motion: cell_str(&r[12]),
+                    audio_url,
+                    audio_path,
+                }
             })
-        })?;
-        rows.collect()
+            .collect())
     }
 
-    pub fn list_projects(&self) -> Result<Vec<ProjectRecord>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, title, COALESCE(style, 'rick-clips-2d3d'), COALESCE(status, 'draft'),
-                    COALESCE(voice_name, 'Charon'), COALESCE(voice_style, ''), COALESCE(bgm_id, 'bgm-carefree'),
-                    COALESCE(duration_seconds, 0.0), COALESCE(output_video_path, ''),
-                    COALESCE(error_message, ''), COALESCE(created_at, '')
-             FROM video_projects ORDER BY created_at DESC, id DESC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let output_video_path: String = row.get(8)?;
+    fn load_scenes_local(conn: &Connection, project_id: i64) -> Result<Vec<SceneRecord>, String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, COALESCE(order_index, 0), COALESCE(narration_text, ''), COALESCE(duration_seconds, 1.4),
+                        COALESCE(scene_3d_id, 'office_coffee_3d'), COALESCE(char_head, 'head_cream'),
+                        COALESCE(char_expression, 'surprised'), COALESCE(char_hair, 'dark_swoop'),
+                        COALESCE(char_pose, 'holding_item'), COALESCE(char_outfit, 'office_shirt'),
+                        COALESCE(char_prop, 'none'), COALESCE(curve_preset, 'pico'),
+                        COALESCE(camera_motion, 'zoom_in'), COALESCE(audio_path, '')
+                 FROM video_scenes WHERE project_id = ?1 ORDER BY order_index ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![project_id], |row| {
+                let audio_path: String = row.get(13)?;
+                let audio_url = if audio_path.is_empty() {
+                    String::new()
+                } else {
+                    let name = Path::new(&audio_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    format!("/media/audio/{name}")
+                };
+                Ok(SceneRecord {
+                    id: row.get(0)?,
+                    order_index: row.get(1)?,
+                    narration_text: row.get(2)?,
+                    duration_seconds: row.get(3)?,
+                    scene_3d_id: row.get(4)?,
+                    char_head: row.get(5)?,
+                    char_expression: row.get(6)?,
+                    char_hair: row.get(7)?,
+                    char_pose: row.get(8)?,
+                    char_outfit: row.get(9)?,
+                    char_prop: row.get(10)?,
+                    curve_preset: row.get(11)?,
+                    camera_motion: row.get(12)?,
+                    audio_url,
+                    audio_path,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub async fn list_projects(&self) -> Result<Vec<ProjectRecord>, String> {
+        let sql = "SELECT id, title, COALESCE(style, 'rick-clips-2d3d'), COALESCE(status, 'draft'),
+                          COALESCE(voice_name, 'Charon'), COALESCE(voice_style, ''), COALESCE(bgm_id, 'bgm-carefree'),
+                          COALESCE(duration_seconds, 0.0), COALESCE(output_video_path, ''),
+                          COALESCE(error_message, ''), COALESCE(created_at, '')
+                   FROM video_projects ORDER BY created_at DESC, id DESC";
+
+        if let Some(ref turso) = self.turso {
+            let res = turso.exec(sql, vec![]).await?;
+            let rows = res["rows"].as_array().cloned().unwrap_or_default();
+            let mut projects = Vec::with_capacity(rows.len());
+            for r in rows {
+                let pid = cell_i64(&r[0]);
+                let output_video_path = cell_str(&r[8]);
+                let video_url = if output_video_path.is_empty() {
+                    String::new()
+                } else {
+                    let name = Path::new(&output_video_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    format!("/media/renders/{name}")
+                };
+                let scenes = Self::load_scenes_turso(turso, pid).await?;
+                projects.push(ProjectRecord {
+                    id: pid,
+                    title: cell_str(&r[1]),
+                    style: cell_str(&r[2]),
+                    status: cell_str(&r[3]),
+                    voice_name: cell_str(&r[4]),
+                    voice_style: cell_str(&r[5]),
+                    bgm_id: cell_str(&r[6]),
+                    duration_seconds: cell_f64(&r[7]),
+                    video_url,
+                    output_video_path,
+                    error_message: cell_str(&r[9]),
+                    created_at: cell_str(&r[10]),
+                    scenes,
+                });
+            }
+            return Ok(projects);
+        }
+
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                let output_video_path: String = row.get(8)?;
+                let video_url = if output_video_path.is_empty() {
+                    String::new()
+                } else {
+                    let name = Path::new(&output_video_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    format!("/media/renders/{name}")
+                };
+                Ok(ProjectRecord {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    style: row.get(2)?,
+                    status: row.get(3)?,
+                    voice_name: row.get(4)?,
+                    voice_style: row.get(5)?,
+                    bgm_id: row.get(6)?,
+                    duration_seconds: row.get(7)?,
+                    video_url,
+                    output_video_path,
+                    error_message: row.get(9)?,
+                    created_at: row.get(10)?,
+                    scenes: Vec::new(),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut projects: Vec<ProjectRecord> = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        for p in &mut projects {
+            p.scenes = Self::load_scenes_local(&conn, p.id)?;
+        }
+        Ok(projects)
+    }
+
+    pub async fn get_project(&self, project_id: i64) -> Result<Option<ProjectRecord>, String> {
+        let sql = "SELECT id, title, COALESCE(style, 'rick-clips-2d3d'), COALESCE(status, 'draft'),
+                          COALESCE(voice_name, 'Charon'), COALESCE(voice_style, ''), COALESCE(bgm_id, 'bgm-carefree'),
+                          COALESCE(duration_seconds, 0.0), COALESCE(output_video_path, ''),
+                          COALESCE(error_message, ''), COALESCE(created_at, '')
+                   FROM video_projects WHERE id = ?1";
+
+        if let Some(ref turso) = self.turso {
+            let res = turso.exec(sql, vec![hrana_int(project_id)]).await?;
+            let rows = res["rows"].as_array().cloned().unwrap_or_default();
+            let Some(r) = rows.into_iter().next() else {
+                return Ok(None);
+            };
+            let output_video_path = cell_str(&r[8]);
             let video_url = if output_video_path.is_empty() {
                 String::new()
             } else {
@@ -298,38 +616,26 @@ impl DbPool {
                     .unwrap_or("");
                 format!("/media/renders/{name}")
             };
-            Ok(ProjectRecord {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                style: row.get(2)?,
-                status: row.get(3)?,
-                voice_name: row.get(4)?,
-                voice_style: row.get(5)?,
-                bgm_id: row.get(6)?,
-                duration_seconds: row.get(7)?,
+            let scenes = Self::load_scenes_turso(turso, project_id).await?;
+            return Ok(Some(ProjectRecord {
+                id: cell_i64(&r[0]),
+                title: cell_str(&r[1]),
+                style: cell_str(&r[2]),
+                status: cell_str(&r[3]),
+                voice_name: cell_str(&r[4]),
+                voice_style: cell_str(&r[5]),
+                bgm_id: cell_str(&r[6]),
+                duration_seconds: cell_f64(&r[7]),
                 video_url,
                 output_video_path,
-                error_message: row.get(9)?,
-                created_at: row.get(10)?,
-                scenes: Vec::new(),
-            })
-        })?;
-        let mut projects: Vec<ProjectRecord> = rows.collect::<Result<Vec<_>, _>>()?;
-        for p in &mut projects {
-            p.scenes = Self::load_scenes_for_project(&conn, p.id)?;
+                error_message: cell_str(&r[9]),
+                created_at: cell_str(&r[10]),
+                scenes,
+            }));
         }
-        Ok(projects)
-    }
 
-    pub fn get_project(&self, project_id: i64) -> Result<Option<ProjectRecord>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, title, COALESCE(style, 'rick-clips-2d3d'), COALESCE(status, 'draft'),
-                    COALESCE(voice_name, 'Charon'), COALESCE(voice_style, ''), COALESCE(bgm_id, 'bgm-carefree'),
-                    COALESCE(duration_seconds, 0.0), COALESCE(output_video_path, ''),
-                    COALESCE(error_message, ''), COALESCE(created_at, '')
-             FROM video_projects WHERE id = ?1",
-        )?;
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
         let mut project = stmt
             .query_row(params![project_id], |row| {
                 let output_video_path: String = row.get(8)?;
@@ -358,14 +664,15 @@ impl DbPool {
                     scenes: Vec::new(),
                 })
             })
-            .optional()?;
+            .optional()
+            .map_err(|e| e.to_string())?;
         if let Some(ref mut p) = project {
-            p.scenes = Self::load_scenes_for_project(&conn, p.id)?;
+            p.scenes = Self::load_scenes_local(&conn, p.id)?;
         }
         Ok(project)
     }
 
-    pub fn create_project(
+    pub async fn create_project(
         &self,
         title: &str,
         style: &str,
@@ -373,9 +680,7 @@ impl DbPool {
         voice_style: &str,
         bgm_id: &str,
         scenes: &[SceneInput],
-    ) -> Result<ProjectRecord, rusqlite::Error> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+    ) -> Result<ProjectRecord, String> {
         let now = Utc::now().to_rfc3339();
         let script_text: String = scenes
             .iter()
@@ -384,108 +689,243 @@ impl DbPool {
             .collect::<Vec<_>>()
             .join("\n");
 
-        tx.execute(
-            "INSERT INTO video_projects (title, style, status, voice_name, voice_style, bgm_id, script_text, output_video_path, duration_seconds, error_message, created_at, updated_at)
-             VALUES (?1, ?2, 'draft', ?3, ?4, ?5, ?6, '', 0.0, '', ?7, ?7)",
-            params![title, style, voice_name, voice_style, bgm_id, script_text, now],
-        )?;
-        let project_id = tx.last_insert_rowid();
+        if let Some(ref turso) = self.turso {
+            let res = turso
+                .exec(
+                    "INSERT INTO video_projects (title, style, status, voice_name, voice_style, bgm_id, script_text, output_video_path, duration_seconds, error_message, created_at, updated_at)
+                     VALUES (?1, ?2, 'draft', ?3, ?4, ?5, ?6, '', 0.0, '', ?7, ?7)",
+                    vec![
+                        hrana_text(title),
+                        hrana_text(style),
+                        hrana_text(voice_name),
+                        hrana_text(voice_style),
+                        hrana_text(bgm_id),
+                        hrana_text(&script_text),
+                        hrana_text(&now),
+                    ],
+                )
+                .await?;
+            let project_id = res["last_insert_rowid"]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .or_else(|| res["last_insert_rowid"].as_i64())
+                .ok_or_else(|| "Falha ao obter project_id no Turso".to_string())?;
 
-        for (idx, sc) in scenes.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO video_scenes (project_id, order_index, narration_text, duration_seconds, scene_3d_id, char_head, char_expression, char_hair, char_pose, char_outfit, char_prop, curve_preset, camera_motion, audio_path)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '')",
-                params![
-                    project_id,
-                    idx as i64,
-                    sc.narration_text,
-                    sc.duration_seconds,
-                    sc.scene_3d_id,
-                    sc.char_head,
-                    sc.char_expression,
-                    sc.char_hair,
-                    sc.char_pose,
-                    sc.char_outfit,
-                    sc.char_prop,
-                    sc.curve_preset,
-                    sc.camera_motion
-                ],
-            )?;
+            for (idx, sc) in scenes.iter().enumerate() {
+                turso
+                    .exec(
+                        "INSERT INTO video_scenes (project_id, order_index, narration_text, duration_seconds, scene_3d_id, char_head, char_expression, char_hair, char_pose, char_outfit, char_prop, curve_preset, camera_motion, audio_path)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '')",
+                        vec![
+                            hrana_int(project_id),
+                            hrana_int(idx as i64),
+                            hrana_text(&sc.narration_text),
+                            hrana_float(sc.duration_seconds),
+                            hrana_text(&sc.scene_3d_id),
+                            hrana_text(&sc.char_head),
+                            hrana_text(&sc.char_expression),
+                            hrana_text(&sc.char_hair),
+                            hrana_text(&sc.char_pose),
+                            hrana_text(&sc.char_outfit),
+                            hrana_text(&sc.char_prop),
+                            hrana_text(&sc.curve_preset),
+                            hrana_text(&sc.camera_motion),
+                        ],
+                    )
+                    .await?;
+            }
+            return self
+                .get_project(project_id)
+                .await?
+                .ok_or_else(|| "Projeto recém-criado não encontrado".to_string());
         }
-        tx.commit()?;
-        drop(conn);
-        Ok(self.get_project(project_id)?.expect("created project exists"))
+
+        let project_id = {
+            let mut conn = self.local.as_ref().unwrap().lock().unwrap();
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO video_projects (title, style, status, voice_name, voice_style, bgm_id, script_text, output_video_path, duration_seconds, error_message, created_at, updated_at)
+                 VALUES (?1, ?2, 'draft', ?3, ?4, ?5, ?6, '', 0.0, '', ?7, ?7)",
+                params![title, style, voice_name, voice_style, bgm_id, script_text, now],
+            )
+            .map_err(|e| e.to_string())?;
+            let pid = tx.last_insert_rowid();
+            for (idx, sc) in scenes.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO video_scenes (project_id, order_index, narration_text, duration_seconds, scene_3d_id, char_head, char_expression, char_hair, char_pose, char_outfit, char_prop, curve_preset, camera_motion, audio_path)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '')",
+                    params![
+                        pid,
+                        idx as i64,
+                        sc.narration_text,
+                        sc.duration_seconds,
+                        sc.scene_3d_id,
+                        sc.char_head,
+                        sc.char_expression,
+                        sc.char_hair,
+                        sc.char_pose,
+                        sc.char_outfit,
+                        sc.char_prop,
+                        sc.curve_preset,
+                        sc.camera_motion
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            pid
+        };
+        self.get_project(project_id)
+            .await?
+            .ok_or_else(|| "Projeto recém-criado não encontrado".to_string())
     }
 
-    pub fn update_project_status(&self, project_id: i64, status: &str, error_message: &str) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+    pub async fn update_project_status(&self, project_id: i64, status: &str, error_message: &str) -> Result<(), String> {
         let now = Utc::now().to_rfc3339();
-        conn.execute(
-            "UPDATE video_projects SET status = ?1, error_message = ?2, updated_at = ?3 WHERE id = ?4",
-            params![status, error_message, now, project_id],
-        )?;
+        let sql = "UPDATE video_projects SET status = ?1, error_message = ?2, updated_at = ?3 WHERE id = ?4";
+        if let Some(ref turso) = self.turso {
+            turso
+                .exec(
+                    sql,
+                    vec![
+                        hrana_text(status),
+                        hrana_text(error_message),
+                        hrana_text(&now),
+                        hrana_int(project_id),
+                    ],
+                )
+                .await?;
+            return Ok(());
+        }
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        conn.execute(sql, params![status, error_message, now, project_id])
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    pub fn update_scene_duration(&self, scene_id: i64, duration_seconds: f64) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE video_scenes SET duration_seconds = ?1 WHERE id = ?2",
-            params![duration_seconds, scene_id],
-        )?;
+    pub async fn update_scene_duration(&self, scene_id: i64, duration_seconds: f64) -> Result<(), String> {
+        let sql = "UPDATE video_scenes SET duration_seconds = ?1 WHERE id = ?2";
+        if let Some(ref turso) = self.turso {
+            turso
+                .exec(sql, vec![hrana_float(duration_seconds), hrana_int(scene_id)])
+                .await?;
+            return Ok(());
+        }
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        conn.execute(sql, params![duration_seconds, scene_id])
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    pub fn complete_project_render(&self, project_id: i64, output_video_path: &str, duration_seconds: f64) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+    pub async fn complete_project_render(&self, project_id: i64, output_video_path: &str, duration_seconds: f64) -> Result<(), String> {
         let now = Utc::now().to_rfc3339();
+        let sql = "UPDATE video_projects SET output_video_path = ?1, duration_seconds = ?2, status = 'completed', error_message = '', updated_at = ?3 WHERE id = ?4";
+        if let Some(ref turso) = self.turso {
+            turso
+                .exec(
+                    sql,
+                    vec![
+                        hrana_text(output_video_path),
+                        hrana_float(duration_seconds),
+                        hrana_text(&now),
+                        hrana_int(project_id),
+                    ],
+                )
+                .await?;
+            return Ok(());
+        }
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
         conn.execute(
-            "UPDATE video_projects SET output_video_path = ?1, duration_seconds = ?2, status = 'completed', error_message = '', updated_at = ?3 WHERE id = ?4",
+            sql,
             params![output_video_path, duration_seconds, now, project_id],
-        )?;
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    pub fn delete_project(&self, project_id: i64) -> Result<Option<String>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+    pub async fn delete_project(&self, project_id: i64) -> Result<Option<String>, String> {
+        if let Some(ref turso) = self.turso {
+            let res = turso
+                .exec(
+                    "SELECT COALESCE(output_video_path, '') FROM video_projects WHERE id = ?1",
+                    vec![hrana_int(project_id)],
+                )
+                .await?;
+            let rows = res["rows"].as_array().cloned().unwrap_or_default();
+            let Some(r) = rows.into_iter().next() else {
+                return Ok(None);
+            };
+            let path = cell_str(&r[0]);
+            turso
+                .exec("DELETE FROM video_scenes WHERE project_id = ?1", vec![hrana_int(project_id)])
+                .await?;
+            turso
+                .exec("DELETE FROM video_projects WHERE id = ?1", vec![hrana_int(project_id)])
+                .await?;
+            return Ok(Some(path));
+        }
+
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
         let output_path: Option<String> = conn
             .query_row(
                 "SELECT COALESCE(output_video_path, '') FROM video_projects WHERE id = ?1",
                 params![project_id],
                 |r| r.get(0),
             )
-            .optional()?;
+            .optional()
+            .map_err(|e| e.to_string())?;
         if output_path.is_some() {
-            conn.execute("DELETE FROM video_projects WHERE id = ?1", params![project_id])?;
+            conn.execute("DELETE FROM video_projects WHERE id = ?1", params![project_id])
+                .map_err(|e| e.to_string())?;
         }
         Ok(output_path)
     }
 
-    pub fn list_traffic_campaigns(&self) -> Result<Vec<TrafficCampaignRecord>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, project_id, seo_title, COALESCE(description, ''), COALESCE(hashtags, ''),
-                    COALESCE(platforms, ''), COALESCE(status, 'queued'), COALESCE(scheduled_at, ''),
-                    COALESCE(created_at, '')
-             FROM traffic_campaigns ORDER BY id DESC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(TrafficCampaignRecord {
-                id: row.get(0)?,
-                project_id: row.get(1)?,
-                seo_title: row.get(2)?,
-                description: row.get(3)?,
-                hashtags: row.get(4)?,
-                platforms: row.get(5)?,
-                status: row.get(6)?,
-                scheduled_at: row.get(7)?,
-                created_at: row.get(8)?,
+    pub async fn list_traffic_campaigns(&self) -> Result<Vec<TrafficCampaignRecord>, String> {
+        let sql = "SELECT id, project_id, seo_title, COALESCE(description, ''), COALESCE(hashtags, ''),
+                          COALESCE(platforms, ''), COALESCE(status, 'queued'), COALESCE(scheduled_at, ''),
+                          COALESCE(created_at, '')
+                   FROM traffic_campaigns ORDER BY id DESC";
+        if let Some(ref turso) = self.turso {
+            let res = turso.exec(sql, vec![]).await?;
+            let rows = res["rows"].as_array().cloned().unwrap_or_default();
+            return Ok(rows
+                .into_iter()
+                .map(|r| TrafficCampaignRecord {
+                    id: cell_i64(&r[0]),
+                    project_id: cell_opt_i64(&r[1]),
+                    seo_title: cell_str(&r[2]),
+                    description: cell_str(&r[3]),
+                    hashtags: cell_str(&r[4]),
+                    platforms: cell_str(&r[5]),
+                    status: cell_str(&r[6]),
+                    scheduled_at: cell_str(&r[7]),
+                    created_at: cell_str(&r[8]),
+                })
+                .collect());
+        }
+
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(TrafficCampaignRecord {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    seo_title: row.get(2)?,
+                    description: row.get(3)?,
+                    hashtags: row.get(4)?,
+                    platforms: row.get(5)?,
+                    status: row.get(6)?,
+                    scheduled_at: row.get(7)?,
+                    created_at: row.get(8)?,
+                })
             })
-        })?;
-        rows.collect()
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
-    pub fn insert_traffic_campaign(
+    pub async fn insert_traffic_campaign(
         &self,
         project_id: Option<i64>,
         seo_title: &str,
@@ -493,14 +933,46 @@ impl DbPool {
         hashtags: &str,
         platforms: &str,
         scheduled_at: &str,
-    ) -> Result<i64, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+    ) -> Result<i64, String> {
         let now = Utc::now().to_rfc3339();
+        let sql = "INSERT INTO traffic_campaigns (project_id, seo_title, description, hashtags, platforms, status, scheduled_at, created_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7)";
+        if let Some(ref turso) = self.turso {
+            let res = turso
+                .exec(
+                    sql,
+                    vec![
+                        hrana_opt_int(project_id),
+                        hrana_text(seo_title),
+                        hrana_text(description),
+                        hrana_text(hashtags),
+                        hrana_text(platforms),
+                        hrana_text(scheduled_at),
+                        hrana_text(&now),
+                    ],
+                )
+                .await?;
+            return Ok(res["last_insert_rowid"]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .or_else(|| res["last_insert_rowid"].as_i64())
+                .unwrap_or(1));
+        }
+
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
         conn.execute(
-            "INSERT INTO traffic_campaigns (project_id, seo_title, description, hashtags, platforms, status, scheduled_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7)",
-            params![project_id, seo_title, description, hashtags, platforms, scheduled_at, now],
-        )?;
+            sql,
+            params![
+                project_id,
+                seo_title,
+                description,
+                hashtags,
+                platforms,
+                scheduled_at,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(conn.last_insert_rowid())
     }
 }

@@ -49,7 +49,12 @@ async fn main() {
     let settings = Settings::load();
     ensure_storage_dirs(&settings);
 
-    let db = DbPool::open(&settings.db_path).expect("Falha ao abrir SQLite instatikyou.db");
+    let db = DbPool::connect(&settings)
+        .await
+        .expect("Falha ao conectar ao banco (SQLite/Turso)");
+    if db.is_turso() {
+        println!("Banco de dados conectado ao Turso (libSQL).");
+    }
     let state = AppState {
         settings: settings.clone(),
         db,
@@ -118,7 +123,7 @@ async fn healthcheck(State(state): State<AppState>) -> Json<Value> {
         "ffmpeg_available": ffmpeg_ok,
         "google_api_configured": !state.settings.google_api_key.is_empty(),
         "kaggle_worker_configured": !state.settings.kaggle_worker_url.is_empty(),
-        "turso_configured": !state.settings.turso_database_url.is_empty() && !state.settings.turso_auth_token.is_empty(),
+        "turso_configured": state.db.is_turso(),
         "r2_configured": !state.settings.r2_endpoint.is_empty(),
         "postiz_configured": !state.settings.postiz_api_url.is_empty(),
     }))
@@ -196,7 +201,8 @@ async fn list_curves(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let custom = state
         .db
         .list_custom_curves()
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     for c in custom {
         let samples = sample_curve(c.p1x, c.p1y, c.p2x, c.p2y, 40);
@@ -238,7 +244,8 @@ async fn create_curve(
     let exists = state
         .db
         .custom_curve_exists(&slug)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     if is_builtin || exists {
         return Err(api_err(StatusCode::CONFLICT, "Já existe uma curva com esse nome."));
     }
@@ -256,7 +263,8 @@ async fn create_curve(
     state
         .db
         .insert_custom_curve(&rec)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     Ok(Json(json!({ "slug": slug, "name": body.name })))
 }
@@ -342,7 +350,8 @@ async fn list_projects(State(state): State<AppState>) -> ApiResult<Json<Value>> 
     let projects = state
         .db
         .list_projects()
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(json!({ "projects": projects })))
 }
 
@@ -363,7 +372,8 @@ async fn create_project(
             &body.bgm_id,
             &body.scenes,
         )
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(serde_json::to_value(project).unwrap()))
 }
 
@@ -374,13 +384,15 @@ async fn render_project(
     let project = state
         .db
         .get_project(project_id)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "Projeto não encontrado."))?;
 
     state
         .db
         .update_project_status(project.id, "rendering", "")
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let bg_state = state.clone();
     tokio::spawn(async move {
@@ -402,7 +414,7 @@ async fn execute_render_job(state: AppState, project_id: i64) {
         let mut project = state
             .db
             .get_project(project_id)
-            .map_err(|e| e.to_string())?
+            .await?
             .ok_or_else(|| "Projeto não encontrado".to_string())?;
 
         if temp_frames_dir.exists() {
@@ -459,7 +471,7 @@ async fn execute_render_job(state: AppState, project_id: i64) {
                 let weight = sc.narration_text.trim().chars().count().max(1) as f64 / total_chars as f64;
                 let dur = ((total_audio_dur * weight) * 100.0).round() / 100.0;
                 sc.duration_seconds = dur.max(1.0);
-                let _ = state.db.update_scene_duration(sc.id, sc.duration_seconds);
+                let _ = state.db.update_scene_duration(sc.id, sc.duration_seconds).await;
             }
         }
 
@@ -520,13 +532,13 @@ async fn execute_render_job(state: AppState, project_id: i64) {
         state
             .db
             .complete_project_render(project.id, &output_mp4.to_string_lossy(), dur_rounded)
-            .map_err(|e| e.to_string())?;
+            .await?;
         Ok(())
     }
     .await;
 
     if let Err(err) = res {
-        let _ = state.db.update_project_status(project_id, "failed", &err);
+        let _ = state.db.update_project_status(project_id, "failed", &err).await;
     }
     let _ = std::fs::remove_dir_all(&temp_frames_dir);
 }
@@ -538,7 +550,8 @@ async fn delete_project(
     let deleted = state
         .db
         .delete_project(project_id)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     match deleted {
         None => Err(api_err(StatusCode::NOT_FOUND, "Projeto não encontrado.")),
         Some(path) => {
@@ -604,7 +617,8 @@ async fn list_traffic_campaigns(State(state): State<AppState>) -> ApiResult<Json
     let items = state
         .db
         .list_traffic_campaigns()
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(json!({ "campaigns": items })))
 }
 
@@ -628,6 +642,7 @@ async fn create_traffic_campaign(
             &platforms_str,
             &body.scheduled_at,
         )
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(json!({ "id": id, "status": "queued" })))
 }
