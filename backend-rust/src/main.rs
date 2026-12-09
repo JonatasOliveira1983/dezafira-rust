@@ -76,14 +76,16 @@ async fn main() {
         println!("Banco de dados conectado ao Turso (libSQL).");
     }
 
-    let initial_kaggle_url = if !settings.kaggle_worker_url.is_empty() {
-        settings.kaggle_worker_url.clone()
+    let db_kaggle_url = db
+        .get_setting("kaggle_worker_url")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let initial_kaggle_url = if !db_kaggle_url.is_empty() {
+        db_kaggle_url
     } else {
-        db.get_setting("kaggle_worker_url")
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+        settings.kaggle_worker_url.clone()
     };
 
     if db.list_products().await.map(|v| v.is_empty()).unwrap_or(false) {
