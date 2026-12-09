@@ -492,6 +492,33 @@ label {
   gap: 8px;
 }
 
+.motion-stage {
+  margin-top: 12px;
+  height: 40px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+}
+
+.motion-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--primary);
+  position: absolute;
+  left: 12px;
+}
+
+.btn.active {
+  background: var(--surface-hover);
+  border-color: var(--primary);
+  color: var(--text);
+}
+
 .hidden { display: none !important; }
 
 .toast {

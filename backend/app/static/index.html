@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Desafira — Estúdio de Mídia &amp; Tráfego 9:16</title>
-  <link rel="stylesheet" href="/static/css/studio.css" />
+  <link rel="stylesheet" href="/static/css/studio.css?v=2.0.1" />
 </head>
 <body>
   <header class="mobile-topbar">
@@ -103,12 +103,10 @@
               <label>Roupa <select id="cb-outfit"></select></label>
               <label>Objeto (Prop) <select id="cb-prop"></select></label>
             </div>
+            <button class="btn btn-gold" id="btn-copy-char" style="width:100%;margin-top:12px;">Aplicar na Cena Atual</button>
           </aside>
           <div>
-            <h3 style="margin-bottom:10px;">Cenários 3D (Blender EEVEE)</h3>
-            <div id="scenes-3d-grid" class="asset-grid"></div>
-            <h3 style="margin:16px 0 10px;">Expressões Faciais</h3>
-            <div id="expressions-grid" class="asset-grid"></div>
+            <div id="library-grid" class="asset-grid"></div>
           </div>
         </div>
       </section>
@@ -123,22 +121,30 @@
         </div>
         <div class="curves-layout">
           <div class="card curve-canvas-card">
-            <canvas id="curves-canvas" width="520" height="360"></canvas>
-            <div class="row-gap" style="margin-top:12px;">
-              <button class="btn btn-outline" id="btn-curve-mode">Modo: Velocidade</button>
+            <div class="row-gap" style="margin-bottom:12px;">
+              <button class="btn btn-outline active" id="mode-speed">Velocidade</button>
+              <button class="btn btn-outline" id="mode-value">Valor</button>
               <button class="btn btn-gold" id="btn-play-curve">Simular Movimento</button>
             </div>
+            <canvas id="curve-editor-canvas" width="520" height="360"></canvas>
+            <div id="motion-stage" class="motion-stage"><div id="motion-dot" class="motion-dot"></div></div>
           </div>
           <div class="card">
-            <h3>Presets &amp; Novo Preset</h3>
+            <h3>Presets &amp; Coordenadas</h3>
+            <div id="curve-presets-bar" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;"></div>
+            <p id="curve-desc" class="muted" style="margin-bottom:12px;"></p>
             <div class="form-grid">
-              <label>Preset <select id="curve-preset-select"></select></label>
+              <label>P1 X <input type="number" id="p1x" step="0.01" min="0" max="1" value="0.12" /></label>
+              <label>P1 Y <input type="number" id="p1y" step="0.01" min="-0.5" max="1.5" value="0.98" /></label>
+              <label>P2 X <input type="number" id="p2x" step="0.01" min="0" max="1" value="0.22" /></label>
+              <label>P2 Y <input type="number" id="p2y" step="0.01" min="-0.5" max="1.5" value="1.00" /></label>
+            </div>
+            <div style="margin-top:12px;">
               <label>Nome do novo preset <input type="text" id="new-curve-name" placeholder="Ex: Meu Pico Turbo" /></label>
             </div>
             <div style="margin-top:12px;">
               <button class="btn btn-gold" id="btn-save-curve">Salvar Preset</button>
             </div>
-            <div class="muted" id="curve-coords-info" style="margin-top:12px;font-family:var(--font-mono);font-size:12px;"></div>
           </div>
         </div>
       </section>
@@ -294,8 +300,8 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/js/curves_editor.js"></script>
-  <script src="/static/js/character_builder.js"></script>
-  <script src="/static/js/app.js"></script>
+  <script src="/static/js/curves_editor.js?v=2.0.1"></script>
+  <script src="/static/js/character_builder.js?v=2.0.1"></script>
+  <script src="/static/js/app.js?v=2.0.1"></script>
 </body>
 </html>
