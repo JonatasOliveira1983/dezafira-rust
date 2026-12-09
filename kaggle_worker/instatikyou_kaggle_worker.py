@@ -147,6 +147,15 @@ def create_app():
         except Exception:
             return {"intent": "conversa_livre", "is_write": False, "engine": "fallback"}
 
+    @app.post("/audio-beats")
+    def analyze_audio_beats(audio_path: str):
+        import librosa
+
+        y, sr = librosa.load(audio_path, sr=None)
+        tempo, beats = librosa.beat.beat_track(y=y, sr=sr)
+        beat_times = librosa.frames_to_time(beats, sr=sr).tolist()
+        return {"tempo_bpm": float(tempo), "beat_times": [round(t, 3) for t in beat_times[:120]]}
+
     @app.post("/video")
     def generate_video(req: VideoReq):
         from diffusers.utils import export_to_video

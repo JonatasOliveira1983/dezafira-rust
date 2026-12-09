@@ -88,6 +88,18 @@ pub fn mcp_tools_list() -> Value {
             "name": "check_kaggle_gpu",
             "description": "Verifica se o Worker GPU do Kaggle está online e quantas GPUs estão disponíveis.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "openverse_search_media",
+            "description": "Busca imagens ou áudios gratuitos Creative Commons na API do Openverse para usar como B-roll ou trilha.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Termo de busca (em inglês retorna mais resultados)." },
+                    "media_type": { "type": "string", "enum": ["images", "audio"], "description": "Tipo de mídia: images ou audio." }
+                },
+                "required": ["query"]
+            }
         }
     ])
 }
@@ -277,6 +289,45 @@ pub async fn execute_mcp_tool(
             Ok(json!({ "campaign_id": id, "metadata": meta }))
         }
         "check_kaggle_gpu" => Ok(check_kaggle_health(settings).await),
+        "openverse_search_media" => {
+            let query = args["query"]
+                .as_str()
+                .ok_or_else(|| "Campo 'query' obrigatório".to_string())?;
+            let media_type = if args["media_type"].as_str() == Some("audio") {
+                "audio"
+            } else {
+                "images"
+            };
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .user_agent("DesafiraRust/2.0")
+                .build()
+                .map_err(|e| e.to_string())?;
+            let resp = client
+                .get(format!("https://api.openverse.org/v1/{media_type}/"))
+                .query(&[("q", query), ("page_size", "6")])
+                .send()
+                .await
+                .map_err(|e| format!("Erro ao consultar Openverse: {e}"))?;
+            let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+            let items: Vec<Value> = val["results"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .take(6)
+                        .map(|r| {
+                            json!({
+                                "title": r["title"],
+                                "url": r["url"],
+                                "license": r["license"],
+                                "creator": r["creator"]
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({ "media_type": media_type, "query": query, "results": items }))
+        }
         _ => Err(format!("Ferramenta MCP desconhecida: {name}")),
     }
 }
