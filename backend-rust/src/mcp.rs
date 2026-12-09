@@ -140,20 +140,57 @@ pub async fn execute_mcp_tool(
         "kaggle_generate_video" => {
             let prompt = args["prompt"]
                 .as_str()
-                .ok_or_else(|| "Campo 'prompt' obrigatório".to_string())?;
-            let model = args["model"].as_str().unwrap_or("wan2.1");
+                .ok_or_else(|| "Campo 'prompt' obrigatório".to_string())?
+                .to_string();
+            let model = args["model"].as_str().unwrap_or("wan2.1").to_string();
+            let title = format!("Kaggle {model}: {}", prompt.chars().take(48).collect::<String>());
+            let scenes = vec![SceneInput {
+                narration_text: prompt.clone(),
+                duration_seconds: 2.2,
+                scene_3d_id: "office_coffee_3d".to_string(),
+                char_head: "head_cream".to_string(),
+                char_expression: "surprised".to_string(),
+                char_hair: "dark_swoop".to_string(),
+                char_pose: "holding_item".to_string(),
+                char_outfit: "office_shirt".to_string(),
+                char_prop: "none".to_string(),
+                curve_preset: "pico".to_string(),
+                camera_motion: "zoom_in".to_string(),
+            }];
+            let proj = db
+                .create_project(&title, "kaggle-gpu-video", "Charon", "", "none", &scenes)
+                .await?;
+            db.update_project_status(proj.id, "rendering", "").await?;
+
+            let bg_settings = settings.clone();
+            let bg_db = db.clone();
+            let proj_id = proj.id;
             let req = KaggleVideoRequest {
-                prompt: prompt.to_string(),
-                model: model.to_string(),
-                num_frames: 33,
+                prompt,
+                model: model.clone(),
+                num_frames: 25,
                 width: 480,
                 height: 832,
             };
-            let (path, url) = generate_video_kaggle(settings, &req).await?;
+            tokio::spawn(async move {
+                match generate_video_kaggle(&bg_settings, &req).await {
+                    Ok((path, _url)) => {
+                        let _ = bg_db.log_usage("kaggle_video", 1.0, 0.0).await;
+                        let _ = bg_db
+                            .complete_project_render(proj_id, &path.to_string_lossy(), 2.2)
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = bg_db.update_project_status(proj_id, "failed", &err).await;
+                    }
+                }
+            });
+
             Ok(json!({
-                "video_path": path.to_string_lossy(),
-                "video_url": url,
-                "model": model
+                "status": "rendering",
+                "project_id": proj.id,
+                "model": model,
+                "message": "Geração iniciada em segundo plano na GPU do Kaggle. Acompanhe o resultado na aba Resultados."
             }))
         }
         "generate_voice" => {
