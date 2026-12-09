@@ -99,6 +99,7 @@ def create_app():
 
     app = FastAPI(title="Dezafira Kaggle GPU Worker")
     slot = ModelSlot()
+    gpu_lock = threading.Lock()
 
     class VideoReq(BaseModel):
         prompt: str
@@ -158,57 +159,65 @@ def create_app():
     def generate_video(req: VideoReq):
         from diffusers.utils import export_to_video
 
-        if req.model == "ltx":
-            def _load_ltx():
-                from diffusers import LTXPipeline
+        try:
+            with gpu_lock:
+                if req.model == "ltx":
+                    def _load_ltx():
+                        from diffusers import LTXPipeline
 
-                pipe = LTXPipeline.from_pretrained(
-                    "Lightricks/LTX-Video",
-                    torch_dtype=torch.bfloat16,
-                    cache_dir="/tmp/hf_cache",
-                )
-                pipe.enable_model_cpu_offload()
-                return pipe
+                        pipe = LTXPipeline.from_pretrained(
+                            "Lightricks/LTX-Video",
+                            torch_dtype=torch.bfloat16,
+                            cache_dir="/tmp/hf_cache",
+                        )
+                        pipe.enable_model_cpu_offload()
+                        return pipe
 
-            pipe = slot.load("ltx", _load_ltx)
-            video = pipe(
-                prompt=req.prompt,
-                width=req.width,
-                height=req.height,
-                num_frames=req.num_frames,
-                num_inference_steps=25,
-            ).frames[0]
-            fps = 24
-        else:
-            def _load_wan():
-                from diffusers import AutoencoderKLWan, WanPipeline
+                    pipe = slot.load("ltx", _load_ltx)
+                    video = pipe(
+                        prompt=req.prompt,
+                        width=req.width,
+                        height=req.height,
+                        num_frames=req.num_frames,
+                        num_inference_steps=25,
+                    ).frames[0]
+                    fps = 24
+                else:
+                    def _load_wan():
+                        from diffusers import AutoencoderKLWan, WanPipeline
 
-                model_id = "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
-                vae = AutoencoderKLWan.from_pretrained(
-                    model_id, subfolder="vae", torch_dtype=torch.float32, cache_dir="/tmp/hf_cache"
-                )
-                pipe = WanPipeline.from_pretrained(
-                    model_id, vae=vae, torch_dtype=torch.bfloat16, cache_dir="/tmp/hf_cache"
-                )
-                pipe.enable_model_cpu_offload()
-                return pipe
+                        model_id = "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+                        vae = AutoencoderKLWan.from_pretrained(
+                            model_id, subfolder="vae", torch_dtype=torch.float32, cache_dir="/tmp/hf_cache"
+                        )
+                        pipe = WanPipeline.from_pretrained(
+                            model_id, vae=vae, torch_dtype=torch.bfloat16, cache_dir="/tmp/hf_cache"
+                        )
+                        pipe.enable_model_cpu_offload()
+                        return pipe
 
-            pipe = slot.load("wan2.1", _load_wan)
-            video = pipe(
-                prompt=req.prompt,
-                height=req.height,
-                width=req.width,
-                num_frames=req.num_frames,
-                guidance_scale=5.0,
-            ).frames[0]
-            fps = 15
+                    pipe = slot.load("wan2.1", _load_wan)
+                    video = pipe(
+                        prompt=req.prompt,
+                        height=req.height,
+                        width=req.width,
+                        num_frames=req.num_frames,
+                        guidance_scale=5.0,
+                    ).frames[0]
+                    fps = 15
 
-        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
-            out_path = tmp.name
-        export_to_video(video, out_path, fps=fps)
-        data = Path(out_path).read_bytes()
-        Path(out_path).unlink(missing_ok=True)
-        return Response(content=data, media_type="video/mp4")
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+            with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
+                out_path = tmp.name
+            export_to_video(video, out_path, fps=fps)
+            data = Path(out_path).read_bytes()
+            Path(out_path).unlink(missing_ok=True)
+            return Response(content=data, media_type="video/mp4")
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Erro no /video: {exc}") from exc
 
     @app.post("/tts")
     async def generate_tts(req: TtsReq):

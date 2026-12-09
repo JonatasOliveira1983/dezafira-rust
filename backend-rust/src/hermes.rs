@@ -104,7 +104,7 @@ pub async fn run_hermes_chat(
             .build()
             .map_err(|e| e.to_string())?;
 
-        for _round in 0..3 {
+        for _round in 0..6 {
             let payload = json!({
                 "model": settings.deepseek_model,
                 "messages": messages,
@@ -173,6 +173,26 @@ pub async fn run_hermes_chat(
                 }));
             }
         }
+        let summary_tools: Vec<String> = tools_executed.iter().map(|t| t.tool.clone()).collect();
+        let reply = if summary_tools.is_empty() {
+            "Operação concluída.".to_string()
+        } else {
+            format!(
+                "Executei {} ferramenta(s) MCP ({}). Acompanhe o andamento na aba Resultados.",
+                summary_tools.len(),
+                summary_tools.join(", ")
+            )
+        };
+        let trace_json = serde_json::to_string(&tools_executed).unwrap_or_default();
+        db.append_hermes_message(&req.session_id, "assistant", &reply, &trace_json)
+            .await?;
+        return Ok(HermesChatResponse {
+            reply,
+            intent: laya.intent,
+            laya_engine: laya.engine,
+            llm_engine: settings.deepseek_model.clone(),
+            tools_executed,
+        });
     }
 
     // Fallback when DEEPSEEK_API_KEY is not set
