@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 
 use crate::config::Settings;
 use crate::db::{DbPool, SceneInput};
-use crate::kaggle_client::{check_kaggle_health, generate_video_kaggle, KaggleVideoRequest};
+use crate::kaggle_client::{check_kaggle_health, generate_video_kaggle_with_progress, KaggleVideoRequest};
 use crate::library::{EXPRESSIONS_LIST, SCENES_3D_META};
 use crate::traffic::{generate_seo_metadata, TrafficOptimizeRequest};
 use crate::tts::{generate_viral_script, generate_voice_audio};
@@ -100,6 +100,16 @@ pub fn mcp_tools_list() -> Value {
                 },
                 "required": ["query"]
             }
+        },
+        {
+            "name": "get_projects_status",
+            "description": "Lista os projetos/clipes mais recentes no Turso/SQLite com status real (rendering, completed, failed), progresso e URL do MP4.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "description": "Quantidade máxima de projetos recentes (padrão 8)." }
+                }
+            }
         }
     ])
 }
@@ -185,7 +195,21 @@ pub async fn execute_mcp_tool(
                 height: 832,
             };
             tokio::spawn(async move {
-                match generate_video_kaggle(&bg_settings, &req).await {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let prog_db = bg_db.clone();
+                let prog_task = tokio::spawn(async move {
+                    while let Some(msg) = rx.recv().await {
+                        let _ = prog_db.update_project_status(proj_id, "rendering", &msg).await;
+                    }
+                });
+
+                let res = generate_video_kaggle_with_progress(&bg_settings, &req, move |msg| {
+                    let _ = tx.send(msg);
+                })
+                .await;
+                let _ = prog_task.await;
+
+                match res {
                     Ok((path, _url)) => {
                         let _ = bg_db.log_usage("kaggle_video", 1.0, 0.0).await;
                         let _ = bg_db
@@ -327,6 +351,38 @@ pub async fn execute_mcp_tool(
                 })
                 .unwrap_or_default();
             Ok(json!({ "media_type": media_type, "query": query, "results": items }))
+        }
+        "get_projects_status" => {
+            let limit = args["limit"].as_u64().unwrap_or(8).clamp(1, 30) as usize;
+            let projects = db.list_projects().await?;
+            let summary: Vec<Value> = projects
+                .into_iter()
+                .take(limit)
+                .map(|p| {
+                    let video_url = if p.output_video_path.is_empty() {
+                        Value::Null
+                    } else {
+                        let fname = std::path::Path::new(&p.output_video_path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        if fname.is_empty() {
+                            Value::Null
+                        } else {
+                            Value::String(format!("/media/renders/{fname}"))
+                        }
+                    };
+                    json!({
+                        "id": p.id,
+                        "title": p.title,
+                        "status": p.status,
+                        "progress_or_error": p.error_message,
+                        "video_url": video_url,
+                        "created_at": p.created_at
+                    })
+                })
+                .collect();
+            Ok(json!({ "projects": summary }))
         }
         _ => Err(format!("Ferramenta MCP desconhecida: {name}")),
     }

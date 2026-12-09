@@ -79,8 +79,9 @@ pub async fn run_hermes_chat(
         - Worker GPU Kaggle configurado: {}.\n\
         - Motores ativos: DeepSeek (roteiros/SEO/raciocínio), Kaggle GPU (Wan2.1, LTX-Video, Kokoro-ONNX PT-BR, Edge-TTS, Librosa), Openverse (B-roll gratuito) e Turso.\n\
         - Não peça chave Gemini ao usuário: o sistema usa DeepSeek + Kaggle Kokoro-ONNX por padrão.\n\
+        - Sempre que o usuário perguntar se um vídeo/clipe já terminou, o que está renderizando ou pedir para continuar ('segue', 'ok', 'próximo'), chame `get_projects_status` primeiro para ver o status real no banco.\n\
         - Produtos cadastrados (RAG):\n{}\n\
-        Use as ferramentas MCP disponíveis sempre que o usuário pedir para consultar produtos, checar GPU, buscar imagens/áudios no Openverse, criar roteiro, gerar vídeo no Kaggle, gerar áudio/voz Kokoro, criar projeto ou otimizar SEO/tráfego.",
+        Use as ferramentas MCP disponíveis sempre que o usuário pedir para consultar produtos, checar GPU, checar status dos projetos (`get_projects_status`), buscar imagens/áudios no Openverse, criar roteiro, gerar vídeo no Kaggle, gerar áudio/voz Kokoro, criar projeto ou otimizar SEO/tráfego.",
         laya.intent,
         laya.is_write,
         !settings.kaggle_worker_url.is_empty(),

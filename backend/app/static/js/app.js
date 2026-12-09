@@ -133,7 +133,10 @@ window.showToast = (msg) => {
     }
   }
 
+  let projectsPollTimer = null;
+
   async function loadProjects() {
+    clearTimeout(projectsPollTimer);
     const res = await fetch("/api/v1/projects");
     const data = await res.json();
     const grid = document.getElementById("projects-grid");
@@ -152,7 +155,7 @@ window.showToast = (msg) => {
 
       const mediaHtml = p.video_url && p.status === "completed"
         ? `<div class="video-frame"><video src="${p.video_url}?t=${Date.now()}" controls playsinline></video></div>`
-        : `<div class="video-frame"><span class="muted">${p.status === "rendering" ? "Renderizando 9:16..." : p.status === "failed" ? (p.error_message || "Falha no render") : "Aguardando render"}</span></div>`;
+        : `<div class="video-frame"><span class="muted">${p.status === "rendering" ? (p.error_message || "Renderizando 9:16...") : p.status === "failed" ? (p.error_message || "Falha no render") : "Aguardando render"}</span></div>`;
 
       card.innerHTML = `
         <div class="project-top">
@@ -182,7 +185,7 @@ window.showToast = (msg) => {
       grid.appendChild(card);
     });
 
-    if (hasRendering) setTimeout(loadProjects, 3500);
+    if (hasRendering) projectsPollTimer = setTimeout(loadProjects, 3500);
   }
 
   async function loadVoices() {

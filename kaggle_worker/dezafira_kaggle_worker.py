@@ -100,6 +100,8 @@ def create_app():
     app = FastAPI(title="Dezafira Kaggle GPU Worker")
     slot = ModelSlot()
     gpu_lock = threading.Lock()
+    video_jobs: dict[str, dict] = {}
+    video_jobs_lock = threading.Lock()
 
     class VideoReq(BaseModel):
         prompt: str
@@ -155,12 +157,19 @@ def create_app():
         beat_times = librosa.frames_to_time(beats, sr=sr).tolist()
         return {"tempo_bpm": float(tempo), "beat_times": [round(t, 3) for t in beat_times[:120]]}
 
-    @app.post("/video")
-    def generate_video(req: VideoReq):
+    def _set_job(job_id: str, **kwargs):
+        with video_jobs_lock:
+            if job_id in video_jobs:
+                video_jobs[job_id].update(kwargs)
+
+    def _run_video_job(job_id: str, req: VideoReq):
         from diffusers.utils import export_to_video
 
+        started = time.time()
         try:
+            _set_job(job_id, status="queued", progress="Na fila da GPU Kaggle...")
             with gpu_lock:
+                _set_job(job_id, status="loading_model", progress=f"Carregando modelo {req.model} na GPU...")
                 if req.model == "ltx":
                     def _load_ltx():
                         from diffusers import LTXPipeline
@@ -174,6 +183,7 @@ def create_app():
                         return pipe
 
                     pipe = slot.load("ltx", _load_ltx)
+                    _set_job(job_id, status="rendering", progress="Renderizando frames LTX-Video...")
                     video = pipe(
                         prompt=req.prompt,
                         width=req.width,
@@ -197,6 +207,7 @@ def create_app():
                         return pipe
 
                     pipe = slot.load("wan2.1", _load_wan)
+                    _set_job(job_id, status="rendering", progress="Renderizando frames Wan2.1...")
                     video = pipe(
                         prompt=req.prompt,
                         height=req.height,
@@ -213,11 +224,65 @@ def create_app():
             with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
                 out_path = tmp.name
             export_to_video(video, out_path, fps=fps)
-            data = Path(out_path).read_bytes()
-            Path(out_path).unlink(missing_ok=True)
-            return Response(content=data, media_type="video/mp4")
+            elapsed = round(time.time() - started, 1)
+            _set_job(
+                job_id,
+                status="done",
+                progress=f"Concluído em {elapsed}s",
+                elapsed_s=elapsed,
+                file_path=out_path,
+            )
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Erro no /video: {exc}") from exc
+            elapsed = round(time.time() - started, 1)
+            _set_job(job_id, status="error", progress=f"Erro: {exc}", elapsed_s=elapsed, error=str(exc))
+
+    @app.post("/video")
+    def generate_video(req: VideoReq):
+        import uuid
+
+        job_id = uuid.uuid4().hex[:12]
+        with video_jobs_lock:
+            video_jobs[job_id] = {
+                "job_id": job_id,
+                "status": "queued",
+                "progress": "Na fila da GPU Kaggle...",
+                "created_at": time.time(),
+                "elapsed_s": 0.0,
+                "error": None,
+                "file_path": None,
+            }
+        threading.Thread(target=_run_video_job, args=(job_id, req), daemon=True).start()
+        return {"job_id": job_id, "status": "queued"}
+
+    @app.get("/video/status/{job_id}")
+    def video_status(job_id: str):
+        with video_jobs_lock:
+            job = video_jobs.get(job_id)
+            if not job:
+                raise HTTPException(status_code=404, detail="Job não encontrado")
+            elapsed = job["elapsed_s"] if job["status"] in ("done", "error") else round(time.time() - job["created_at"], 1)
+            return {
+                "job_id": job_id,
+                "status": job["status"],
+                "progress": job["progress"],
+                "elapsed_s": elapsed,
+                "error": job["error"],
+            }
+
+    @app.get("/video/result/{job_id}")
+    def video_result(job_id: str):
+        with video_jobs_lock:
+            job = video_jobs.get(job_id)
+            if not job:
+                raise HTTPException(status_code=404, detail="Job não encontrado")
+            if job["status"] != "done" or not job["file_path"]:
+                raise HTTPException(status_code=409, detail=f"Job ainda em {job['status']}")
+            out_path = job["file_path"]
+        data = Path(out_path).read_bytes()
+        Path(out_path).unlink(missing_ok=True)
+        with video_jobs_lock:
+            video_jobs.pop(job_id, None)
+        return Response(content=data, media_type="video/mp4")
 
     @app.post("/tts")
     async def generate_tts(req: TtsReq):
