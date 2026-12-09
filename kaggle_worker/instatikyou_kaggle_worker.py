@@ -28,7 +28,7 @@ os.environ.setdefault("PIP_CACHE_DIR", "/tmp/pip_cache")
 # 1. Instalar dependências no /tmp (execute uma vez por sessão no Kaggle)
 # ---------------------------------------------------------------------------
 def install_dependencies():
-    pkgs = [
+    core_pkgs = [
         "fastapi",
         "uvicorn",
         "diffusers>=0.32.2",
@@ -38,11 +38,16 @@ def install_dependencies():
         "imageio",
         "imageio-ffmpeg",
         "huggingface_hub",
-        "kokoro>=0.9.2",
         "soundfile",
-        "llama-cpp-python",
     ]
-    subprocess.check_call(["pip", "install", "-q", *pkgs])
+    subprocess.check_call(["pip", "install", "-q", *core_pkgs])
+
+    # Pacotes opcionais (kokoro exige Python <3.13; fallback automático para edge-tts)
+    for opt_pkg in ["kokoro", "edge-tts", "llama-cpp-python"]:
+        try:
+            subprocess.check_call(["pip", "install", "-q", opt_pkg])
+        except subprocess.CalledProcessError as exc:
+            print(f"[aviso] {opt_pkg} ignorado nesta versão do Python: {exc}")
 
     cf_bin = Path("/tmp/cloudflared")
     if not cf_bin.exists():
