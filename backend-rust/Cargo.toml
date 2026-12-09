@@ -1,8 +1,8 @@
 [package]
 name = "instatikyou-server"
-version = "1.0.0"
+version = "2.1.0"
 edition = "2021"
-description = "InstaTikYou local 9:16 video studio backend in Rust"
+description = "Dezafira 9:16 video and traffic studio backend in Rust"
 
 [dependencies]
 axum = "0.8"

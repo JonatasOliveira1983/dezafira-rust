@@ -1,7 +1,8 @@
-# Arquitetura — Desafira (Rust) v2.0.0
+# Arquitetura — Dezafira (Rust) v2.1.0
 
 > **Repositório:** `https://github.com/JonatasOliveira1983/dezafira-rust`  
-> **Núcleo:** Backend **Rust (Axum + Tokio)** unificando o estúdio 9:16 (**InstaTikYou**) com os módulos de mídia e tráfego do **Dezafira 3.0**.
+> **Produção:** `https://dezafira.com.br`  
+> **Núcleo:** Backend **Rust (Axum + Tokio)** unificando o estúdio 9:16 (**InstaTikYou**) com os módulos de mídia, orquestração (**Hermes + Laya + DeepSeek + MCP**) e tráfego do **Dezafira 3.0**.
 
 ---
 
@@ -9,82 +10,101 @@
 
 ```mermaid
 flowchart TD
-    User["Criador / Estúdio Web"] --> CF["Cloudflare (DNS + SSL + R2 Media)"]
-    CF --> Render["Render Web Service (Docker: Desafira Rust + FFmpeg)"]
-    Render --> Turso["Turso (libSQL Edge Database)"]
-    Render --> Gemini["Google Gemini API (Roteiro + TTS Fallback)"]
-    Render --> Kaggle["Kaggle GPU Worker (2x T4 32GB via Cloudflare Tunnel)"]
-    Render --> Traffic["Módulo Tráfego & SEO (Postiz / Shorts / TikTok / Reels)"]
-    Local["PC Local (Windows)"] --> Blender["Blender 5.3 EEVEE (Render 3D)"]
-    Local --> Render
+    User["Criador / Estúdio Web (Resend UI + Hermes Chat)"] --> CF["Cloudflare DNS + SSL (dezafira.com.br)"]
+    CF --> Render["Render Web Service (Docker: dezafira-server Rust + FFmpeg)"]
+    Render --> Turso["Turso (libSQL HTTP API - DB + RAG + Config)"]
+    Render --> DeepSeek["DeepSeek API (deepseek-chat: Roteiros, SEO & Hermes MCP)"]
+    Render --> Openverse["Openverse API (B-roll & Áudios Creative Commons)"]
+    Render --> Kaggle["Kaggle GPU Worker (2x T4 32GB via TryCloudflare Auto-Link)"]
+    Kaggle -->|"POST /api/v1/kaggle/register"| Render
+    Render --> Traffic["Módulo Tráfego & SEO (Shorts / TikTok / Reels)"]
 ```
 
 ### Componentes Principais
-1. **Servidor Principal (`backend-rust/`):**
-   * **Axum + Tokio:** API REST `/api/v1/*`, arquivos estáticos (`/static`, `/media`), baixa latência e binário único (`desafira-server`).
-   * **Motor de Curvas (`src/curves.rs`):** Bezier cúbica (*Speed Graph* & *Value Graph*) com 7 presets nativos.
-   * **Compositor & Blender (`src/render.rs`, `scripts/director_render.py`):** composição 2D em Rust (`image` crate) e orquestração headless do **Blender 5.3 EEVEE** localmente, com fallback 2D-sobre-3D puro em Rust para ambientes sem GPU (como Render).
-   * **Pós-Produção (`src/ffmpeg.rs`):** concatenação de áudio WAV (`hound`) e mixagem final H.264 `1080×1920 @ 30fps` com narração + BGM + SFX.
-   * **Tráfego & SEO (`src/traffic.rs`):** geração de títulos virais, descrições, hashtags, CTAs e fila de agendamento multiplataforma (`traffic_campaigns`), portando a base do `Dezafira 3.0`.
+1. **Servidor Principal (`backend-rust/` — `v2.1.0`):**
+   * **Axum + Tokio (`src/main.rs`):** API REST `/api/v1/*`, JSON-RPC `/mcp`, arquivos estáticos (`/static`, `/media`), baixa latência e binário único (`desafira-server`).
+   * **Orquestrador Hermes + Laya (`src/hermes.rs`, `src/laya.rs`):** Classificador de intenção determinístico/Laya-322M + loop multi-turn **DeepSeek** com **9 ferramentas MCP** e renderização de Markdown + players `<audio>`/`<video>` inline.
+   * **Motor de Curvas (`src/curves.rs`):** Bezier cúbica (*Speed Graph* & *Value Graph*) com 7 presets nativos e presets customizados.
+   * **Compositor 2D/3D (`src/render.rs`, `src/ffmpeg.rs`):** Composição 2D-sobre-3D puro em Rust (`image` crate) e mixagem final FFmpeg H.264 `1080×1920 @ 30fps` com narração + BGM + SFX.
+   * **Tráfego & SEO (`src/traffic.rs`):** Geração de títulos virais, descrições, hashtags, CTAs e fila de agendamento multiplataforma (`traffic_campaigns`) via DeepSeek.
+   * **Painel Admin & Custos (`/api/v1/admin/overview`):** Monitoramento de saúde em tempo real (Render, Turso latência, DeepSeek, Kaggle GPU e tempo de sessão online).
 2. **Banco de Dados (`src/db.rs`):**
-   * Localmente usa SQLite (`rusqlite` *bundled*).
-   * Preparado via `TURSO_DATABASE_URL` e `TURSO_AUTH_TOKEN` para migração para **Turso (libSQL)** na Fase 2 (Render).
+   * **Produção:** **Turso (libSQL)** via HTTP Pipeline API (`TURSO_DATABASE_URL` + `TURSO_AUTH_TOKEN`).
+   * **Local:** SQLite (`rusqlite` *bundled*).
+   * Armazena projetos, cenas, presets de curvas, produtos (RAG), histórico do Hermes, campanhas de tráfego, logs de uso/custo e configurações dinâmicas (`app_settings`).
 3. **Worker GPU Gratuito no Kaggle (`kaggle_worker/dezafira_kaggle_worker.py`):**
-   * Sem ComfyUI — servidor **FastAPI** em Python puro exposto por `cloudflared` (`KAGGLE_WORKER_URL`), com gerenciamento de VRAM sob demanda (`torch.cuda.empty_cache()`):
-     * `POST /video` — `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` ou `Lightricks/LTX-Video`
-     * `POST /tts` — `Kokoro-82M` (Português PT-BR)
-     * `POST /llm` — `Qwen/Qwen3-Coder-30B-A3B-Instruct` (`GGUF Q4_K_M`)
+   * Sem ComfyUI — servidor **FastAPI** em Python 3.13 exposto por `cloudflared` com gerenciamento de VRAM sob demanda (`ModelSlot` + `gpu_lock` + `torch.cuda.empty_cache()`):
+     * `GET /health` — status e contagem de GPUs.
+     * `POST /video` + `GET /video/status/{job_id}` + `GET /video/result/{job_id}` — fila assíncrona (`Wan-AI/Wan2.1-T2V-1.3B-Diffusers` ou `Lightricks/LTX-Video`), eliminando timeout `524` de 100s do Cloudflare.
+     * `POST /tts` — `Kokoro-ONNX` (`kokoro-v1.0.onnx` PT-BR, compatível com Python 3.13 sem `spacy`) com fallback automático para `edge-tts`.
+     * `POST /audio-beats` — análise de BPM e batidas com `librosa`.
+     * `POST /intent` — classificação `Laya-322M`.
+     * `POST /llm` — `Qwen/Qwen3-Coder-30B-A3B-Instruct` (`GGUF Q4_K_M`).
 
 ---
 
 ## 2. MCP (Model Context Protocol)
 
-O ecossistema **Desafira** adota **MCP** em duas frentes:
+O ecossistema **Dezafira** opera com **MCP** em duas frentes (`src/mcp.rs`):
 
-1. **Migração Incremental Python → Rust (`rust-anything mcp`):**
-   * Instalado e validado com **31 tools MCP** via `rust-anything mcp`.
-   * Fluxo padrão para portar os módulos restantes do `Dezafira 3.0` (`yt_*`, `vsl_*`, `distributor`, `scheduler`, `keyword_miner`):
-     `analyze` → `bridge` → `record` → `port src/port.rs` → `build` → `diff` → `gate`.
-2. **Orquestração de Agentes & Produção:**
-   * Integração via MCP com fluxos externos (ex.: Postiz/n8n para publicação, leitura de métricas e automação de agendamentos).
+1. **9 Tools MCP Nativas do Orquestrador Hermes (`/mcp` JSON-RPC + OpenAI Function Calling):**
+   * `get_product_context` — consulta produtos cadastrados no RAG (Turso).
+   * `generate_viral_script` — roteiro viral 9:16 em cenas de 1.0s–1.5s via DeepSeek.
+   * `kaggle_generate_video` — dispara renderização assíncrona na GPU Kaggle com polling de progresso em tempo real no card da UI.
+   * `generate_voice` — gera narração PT-BR via Kaggle `Kokoro-ONNX` (`pf_dora`, `pm_alex`, etc.) com fallback `edge-tts`.
+   * `create_project` — cria projeto vertical 9:16 no Turso/SQLite com falas e animações por cena.
+   * `optimize_and_schedule_traffic` — gera SEO (título, descrição, hashtags) e agenda campanha multiplataforma.
+   * `check_kaggle_gpu` — verifica saúde e GPUs disponíveis no worker Kaggle.
+   * `openverse_search_media` — busca imagens e áudios Creative Commons gratuitos na API do Openverse.
+   * `get_projects_status` — consulta no Turso o status real (`rendering`, `completed`, `failed`), progresso e URL MP4 dos projetos recentes.
+2. **Migração Incremental Python → Rust (`rust-anything mcp`):**
+   * Fluxo padrão para portar módulos restantes do `Dezafira 3.0`: `analyze` → `bridge` → `record` → `port src/port.rs` → `build` → `diff` → `gate`.
 
 ---
 
 ## 3. RAG (Retrieval-Augmented Generation)
 
-O módulo de **RAG** do Desafira foi desenhado para evitar roteiros repetitivos e reaproveitar conhecimento validado de retenção:
+O módulo de **RAG** evita roteiros genéricos e ancora o Hermes no contexto real dos produtos e campanhas:
 
-* **Base Vetorial / FTS5 (Turso / libSQL):**
-  * O Turso/libSQL suporta busca vetorial nativa (`F32_BLOB` + `vector_distance_cos`) junto com SQL relacional — eliminando a necessidade de um banco vetorial separado no Render.
-* **Fontes Indexadas:**
-  1. **Histórico de Roteiros & Ganchos Virais:** ganchos dos primeiros 3 segundos que tiveram maior retenção, organizados por nicho.
-  2. **Catálogo de Assets 2D/3D (`library`):** descrições semânticas das 26 expressões, heróis, props e cenários 3D para que o gerador de roteiro escolha automaticamente as combinações visuais mais coerentes.
-  3. **Base de Conhecimento de Nichos (do Dezafira 3.0):** pesquisas de palavras-chave (`keyword_miner`), ângulos de copy (`vsl_jon_benson`) e regras de marca (`1Convite`, `Desafira`).
+* **Base Ativa no Turso (`products` & `hermes_messages`):**
+  * Produtos cadastrados (**Dezafira**, **1Convite**, etc.) com resumo, público-alvo, tom de voz e CTAs, injetados automaticamente no prompt do Hermes e acessíveis via `get_product_context`.
+  * Memória conversacional persistente por sessão no Turso (`hermes_messages`).
+* **Expansão Vetorial Nativa (Turso / libSQL `F32_BLOB`):**
+  * Suporte nativo a `F32_BLOB` + `vector_distance_cos` no mesmo banco Turso (sem vector DB separado) para indexar:
+    1. **Histórico de Roteiros & Ganchos Virais** de maior retenção por nicho.
+    2. **Catálogo de Assets 2D/3D (`library`)** (26 expressões, heróis, props e cenários 3D).
+    3. **Base de Nichos do Dezafira 3.0** (`keyword_miner`, ângulos de copy VSL).
 
 ---
 
 ## 4. Fine-Tuning & Especialização de Modelos (Kaggle 30h/semana)
 
-Aproveitando a cota gratuita de **30 horas/semana** de GPU no Kaggle (`2× T4 = 32 GB VRAM`), o pipeline de **Fine-Tuning** foca em 3 ativos próprios do Desafira:
+Aproveitando a cota gratuita de **30 horas/semana** de GPU no Kaggle (`2× T4 = 32 GB VRAM`), com ferramentas já clonadas na base tecnológica (`VoiceStudio`, `WhisperX`, `motion-design-skill`, `remotion-skills`, `effectcraft`):
 
-1. **LoRA Visual (Estilo Desafira 2D-sobre-3D):**
-   * Dataset curado a partir dos heróis em `backend/storage/assets/char_2d/heroes/` + frames de referência para treinar LoRA leve (SDXL / Flux) e gerar novos personagens, expressões (boca aberta/fechada, piscar) e props com traço 100% consistente.
+1. **LoRA Visual (Estilo Dezafira 2D-sobre-3D):**
+   * Dataset curado a partir dos heróis em `backend/storage/assets/char_2d/heroes/` para treinar LoRA leve (SDXL / Flux) mantendo traço e identidade consistentes.
 2. **Fine-Tuning / LoRA de Roteiros Virais PT-BR (`Qwen`):**
-   * Conjunto de pares `(tema/nicho -> roteiro JSON em cenas de 1.0s–1.5s)` no formato exato da timeline do Desafira, reduzindo dependência de APIs pagas para geração em lote.
-3. **Adaptação de Voz (TTS PT-BR):**
-   * Amostras limpas de narração em português para consistência de timbre e cadência rápida de Shorts/TikTok/Reels.
+   * Pares `(tema/nicho -> roteiro JSON em cenas de 1.0s–1.5s)` no formato exato da timeline do Dezafira.
+3. **Adaptação de Voz & Alinhamento (`VoiceStudio` + `Kokoro-ONNX` + `WhisperX`):**
+   * Narração PT-BR com timbre consistente, alinhamento palavra-a-palavra via `WhisperX` e detecção de batidas via `librosa` (`/audio-beats`).
 
 ---
 
-## 5. Roadmap de Fases
+## 5. Open-Link (Túnel Dinâmico) & Openverse (Mídia Aberta)
 
-* **Fase 1 (Concluída neste repositório):**
-  * Núcleo Rust (`Axum`, `curves`, `db`, `library`, `render`, `ffmpeg`, `tts`, `kaggle_client`, `traffic`) compilado e validado.
-  * Worker GPU do Kaggle sem ComfyUI (`Wan2.1`, `LTX-Video`, `Kokoro`, `Qwen3`) publicado.
-  * `Dockerfile`, `render.yaml` e `.env.example` prontos.
-* **Fase 2 (Próxima — Infra de Produção):**
-  * Conectar `db.rs` ao **Turso (`libsql` crate)** via `TURSO_DATABASE_URL` + `TURSO_AUTH_TOKEN`.
-  * Upload automático dos MP4s/áudios para **Cloudflare R2** (`R2_ENDPOINT`, `R2_BUCKET`).
-  * Deploy contínuo no **Render** via GitHub + domínio **Desafira** no **Cloudflare**.
-* **Fase 3 (Escala de Mídia & Tráfego):**
-  * Portar os módulos avançados de pesquisa/distribuição do `Dezafira 3.0` (`yt_research`, `facebook_ads_spy`, `postiz_client`, `scheduler`) para Rust usando `rust-anything`.
+1. **Open-Link / Auto-Registro do Worker Kaggle (`POST /api/v1/kaggle/register`):**
+   * Ao iniciar no Kaggle, `dezafira_kaggle_worker.py` sobe o túnel `trycloudflare.com` e envia automaticamente sua URL para `https://dezafira.com.br/api/v1/kaggle/register`, que persiste em `app_settings` no Turso e atualiza a memória do servidor Rust sem precisar editar variáveis no Render.
+   * O protocolo assíncrono (`/video` → `/video/status/{job_id}` → `/video/result/{job_id}`) usa apenas requisições curtas (<100ms), evitando o erro `524` (limite de 100s do Cloudflare).
+2. **Openverse (`openverse_search_media`):**
+   * Integração direta com `https://api.openverse.org/v1/` para buscar B-rolls (imagens) e trilhas/áudios Creative Commons gratuitos para compor os vídeos sem custo de licença.
+
+---
+
+## 6. Histórico de Versões & Próximas Fases
+
+* **v2.0.0:** Migração completa do núcleo para Rust (`Axum`), deploy no **Render** + **Turso** + **Cloudflare** (`dezafira.com.br`), UI estilo Resend em 3 colunas + Hermes Chat + Painel Admin & Custos.
+* **v2.1.0 (Atual):** Remoção da dependência obrigatória do Gemini (prioridade **DeepSeek** + **Kaggle Kokoro-ONNX**), fila assíncrona no Kaggle eliminando erro `524`, progresso ao vivo nos cards da UI, tool MCP `get_projects_status`, `openverse_search_media` e worker renomeado para `dezafira_kaggle_worker.py`.
+* **Próxima Fase (Refinamento & Escala):**
+  * Montagem automática final (concatenar múltiplos clipes Wan2.1/LTX + áudio Kokoro-ONNX + BGM Openverse em MP4 1080×1920 via FFmpeg).
+  * Upload automático para **Cloudflare R2** (`R2_ENDPOINT`, `R2_BUCKET`) e publicação via **Postiz**.
+  * Portar módulos avançados do `Dezafira 3.0` (`yt_research`, `facebook_ads_spy`, `scheduler`) para Rust.
