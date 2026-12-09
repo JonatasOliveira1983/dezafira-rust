@@ -1,11 +1,13 @@
 """
-InstaTikYou Kaggle GPU Worker (Sem ComfyUI)
+Dezafira Kaggle GPU Worker (Sem ComfyUI)
 Roda no Kaggle (2x T4 32GB VRAM / Internet ON) usando /tmp para cache de modelos.
 Expõe FastAPI + Cloudflare Tunnel com:
   - GET  /health
-  - POST /video  (Wan-AI/Wan2.1-T2V-1.3B-Diffusers ou Lightricks/LTX-Video)
-  - POST /tts    (Kokoro-82M / VoiceStudio fallback)
-  - POST /llm    (Qwen/Qwen3-Coder-30B-A3B-Instruct GGUF Q4_K_M ou Qwen2.5-7B)
+  - POST /intent      (Laya-322M)
+  - POST /audio-beats (Librosa beat tracking)
+  - POST /video       (Wan-AI/Wan2.1-T2V-1.3B-Diffusers ou Lightricks/LTX-Video)
+  - POST /tts         (Kokoro-ONNX pt-br com fallback Edge-TTS)
+  - POST /llm         (Qwen/Qwen3-Coder-30B-A3B-Instruct GGUF Q4_K_M)
 """
 
 import gc
@@ -95,7 +97,7 @@ def create_app():
     from fastapi.responses import Response
     from pydantic import BaseModel
 
-    app = FastAPI(title="InstaTikYou Kaggle GPU Worker")
+    app = FastAPI(title="Dezafira Kaggle GPU Worker")
     slot = ModelSlot()
 
     class VideoReq(BaseModel):
@@ -284,15 +286,17 @@ def start_worker_with_cloudflare(port: int = 8188):
     server_thread.start()
     time.sleep(2)
 
-    subprocess.Popen(["/tmp/cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}", "--logfile", "/tmp/cf.log"])
-    for _ in range(20):
+    cf_log = Path("/tmp/cf.log")
+    cf_log.unlink(missing_ok=True)
+    subprocess.Popen(["/tmp/cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}", "--logfile", str(cf_log)])
+    for _ in range(30):
         time.sleep(1)
-        if Path("/tmp/cf.log").exists():
-            m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", Path("/tmp/cf.log").read_text())
+        if cf_log.exists():
+            m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", cf_log.read_text())
             if m:
                 url = m.group(0)
                 Path("/kaggle/working/tunnel_url.txt").write_text(url, encoding="utf-8")
-                target_api = os.environ.get("DESAFIRA_PUBLIC_URL", "https://dezafira.com.br").rstrip("/")
+                target_api = os.environ.get("DEZAFIRA_PUBLIC_URL", os.environ.get("DESAFIRA_PUBLIC_URL", "https://dezafira.com.br")).rstrip("/")
                 try:
                     import json as _json
                     req = urllib.request.Request(

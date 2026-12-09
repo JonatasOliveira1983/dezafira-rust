@@ -29,7 +29,7 @@ flowchart TD
 2. **Banco de Dados (`src/db.rs`):**
    * Localmente usa SQLite (`rusqlite` *bundled*).
    * Preparado via `TURSO_DATABASE_URL` e `TURSO_AUTH_TOKEN` para migração para **Turso (libSQL)** na Fase 2 (Render).
-3. **Worker GPU Gratuito no Kaggle (`kaggle_worker/instatikyou_kaggle_worker.py`):**
+3. **Worker GPU Gratuito no Kaggle (`kaggle_worker/dezafira_kaggle_worker.py`):**
    * Sem ComfyUI — servidor **FastAPI** em Python puro exposto por `cloudflared` (`KAGGLE_WORKER_URL`), com gerenciamento de VRAM sob demanda (`torch.cuda.empty_cache()`):
      * `POST /video` — `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` ou `Lightricks/LTX-Video`
      * `POST /tts` — `Kokoro-82M` (Português PT-BR)

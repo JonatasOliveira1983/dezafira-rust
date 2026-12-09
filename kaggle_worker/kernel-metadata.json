@@ -1,7 +1,7 @@
 {
-  "id": "jonatasoliveira1983/instatikyou-gpu-worker",
-  "title": "InstaTikYou GPU Worker",
-  "code_file": "instatikyou_kaggle_worker.py",
+  "id": "jonatasoliveira1983/dezafira-rust-gpu-worker",
+  "title": "Dezafira-Rust GPU Worker",
+  "code_file": "dezafira_kaggle_worker.py",
   "language": "python",
   "kernel_type": "script",
   "is_private": true,
