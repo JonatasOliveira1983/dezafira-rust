@@ -83,6 +83,27 @@ pub struct TrafficCampaignRecord {
     pub created_at: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HermesMessageRecord {
+    pub id: i64,
+    pub session_id: String,
+    pub role: String,
+    pub content: String,
+    pub tool_calls_json: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProductContextRecord {
+    pub slug: String,
+    pub name: String,
+    pub summary: String,
+    pub target_audience: String,
+    pub tone: String,
+    pub cta_url: String,
+    pub updated_at: String,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct SceneInput {
     #[serde(default)]
@@ -179,6 +200,23 @@ const SCHEMA_STATEMENTS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS app_settings (
         key VARCHAR(120) PRIMARY KEY,
         value TEXT DEFAULT '',
+        updated_at DATETIME
+    )",
+    "CREATE TABLE IF NOT EXISTS hermes_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id VARCHAR(120) NOT NULL,
+        role VARCHAR(30) NOT NULL,
+        content TEXT NOT NULL,
+        tool_calls_json TEXT DEFAULT '',
+        created_at DATETIME
+    )",
+    "CREATE TABLE IF NOT EXISTS product_contexts (
+        slug VARCHAR(100) PRIMARY KEY,
+        name VARCHAR(200) NOT NULL,
+        summary TEXT DEFAULT '',
+        target_audience VARCHAR(300) DEFAULT '',
+        tone VARCHAR(200) DEFAULT '',
+        cta_url VARCHAR(300) DEFAULT '',
         updated_at DATETIME
     )",
 ];
@@ -1007,6 +1045,170 @@ impl DbPool {
         let conn = self.local.as_ref().unwrap().lock().unwrap();
         conn.execute(sql, params![key, value, now])
             .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn list_hermes_messages(&self, session_id: &str, limit: usize) -> Result<Vec<HermesMessageRecord>, String> {
+        let sql = "SELECT id, session_id, role, content, COALESCE(tool_calls_json, ''), COALESCE(created_at, '')
+                   FROM hermes_messages WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2";
+        let mut items = if let Some(ref turso) = self.turso {
+            let res = turso
+                .exec(sql, vec![hrana_text(session_id), hrana_int(limit as i64)])
+                .await?;
+            let rows = res["rows"].as_array().cloned().unwrap_or_default();
+            rows.into_iter()
+                .map(|r| HermesMessageRecord {
+                    id: cell_i64(&r[0]),
+                    session_id: cell_str(&r[1]),
+                    role: cell_str(&r[2]),
+                    content: cell_str(&r[3]),
+                    tool_calls_json: cell_str(&r[4]),
+                    created_at: cell_str(&r[5]),
+                })
+                .collect::<Vec<_>>()
+        } else {
+            let conn = self.local.as_ref().unwrap().lock().unwrap();
+            let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![session_id, limit as i64], |row| {
+                    Ok(HermesMessageRecord {
+                        id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        role: row.get(2)?,
+                        content: row.get(3)?,
+                        tool_calls_json: row.get(4)?,
+                        created_at: row.get(5)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        items.reverse();
+        Ok(items)
+    }
+
+    pub async fn append_hermes_message(
+        &self,
+        session_id: &str,
+        role: &str,
+        content: &str,
+        tool_calls_json: &str,
+    ) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let sql = "INSERT INTO hermes_messages (session_id, role, content, tool_calls_json, created_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5)";
+        if let Some(ref turso) = self.turso {
+            turso
+                .exec(
+                    sql,
+                    vec![
+                        hrana_text(session_id),
+                        hrana_text(role),
+                        hrana_text(content),
+                        hrana_text(tool_calls_json),
+                        hrana_text(&now),
+                    ],
+                )
+                .await?;
+            return Ok(());
+        }
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        conn.execute(sql, params![session_id, role, content, tool_calls_json, now])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn clear_hermes_messages(&self, session_id: &str) -> Result<(), String> {
+        let sql = "DELETE FROM hermes_messages WHERE session_id = ?1";
+        if let Some(ref turso) = self.turso {
+            turso.exec(sql, vec![hrana_text(session_id)]).await?;
+            return Ok(());
+        }
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        conn.execute(sql, params![session_id]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn list_products(&self) -> Result<Vec<ProductContextRecord>, String> {
+        let sql = "SELECT slug, name, COALESCE(summary, ''), COALESCE(target_audience, ''),
+                          COALESCE(tone, ''), COALESCE(cta_url, ''), COALESCE(updated_at, '')
+                   FROM product_contexts ORDER BY updated_at DESC";
+        if let Some(ref turso) = self.turso {
+            let res = turso.exec(sql, vec![]).await?;
+            let rows = res["rows"].as_array().cloned().unwrap_or_default();
+            return Ok(rows
+                .into_iter()
+                .map(|r| ProductContextRecord {
+                    slug: cell_str(&r[0]),
+                    name: cell_str(&r[1]),
+                    summary: cell_str(&r[2]),
+                    target_audience: cell_str(&r[3]),
+                    tone: cell_str(&r[4]),
+                    cta_url: cell_str(&r[5]),
+                    updated_at: cell_str(&r[6]),
+                })
+                .collect());
+        }
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ProductContextRecord {
+                    slug: row.get(0)?,
+                    name: row.get(1)?,
+                    summary: row.get(2)?,
+                    target_audience: row.get(3)?,
+                    tone: row.get(4)?,
+                    cta_url: row.get(5)?,
+                    updated_at: row.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub async fn upsert_product(&self, prod: &ProductContextRecord) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let sql = "INSERT INTO product_contexts (slug, name, summary, target_audience, tone, cta_url, updated_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                   ON CONFLICT(slug) DO UPDATE SET
+                     name = excluded.name,
+                     summary = excluded.summary,
+                     target_audience = excluded.target_audience,
+                     tone = excluded.tone,
+                     cta_url = excluded.cta_url,
+                     updated_at = excluded.updated_at";
+        if let Some(ref turso) = self.turso {
+            turso
+                .exec(
+                    sql,
+                    vec![
+                        hrana_text(&prod.slug),
+                        hrana_text(&prod.name),
+                        hrana_text(&prod.summary),
+                        hrana_text(&prod.target_audience),
+                        hrana_text(&prod.tone),
+                        hrana_text(&prod.cta_url),
+                        hrana_text(&now),
+                    ],
+                )
+                .await?;
+            return Ok(());
+        }
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        conn.execute(
+            sql,
+            params![
+                prod.slug,
+                prod.name,
+                prod.summary,
+                prod.target_audience,
+                prod.tone,
+                prod.cta_url,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 }

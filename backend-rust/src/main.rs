@@ -2,8 +2,11 @@ mod config;
 mod curves;
 mod db;
 mod ffmpeg;
+mod hermes;
 mod kaggle_client;
+mod laya;
 mod library;
+mod mcp;
 mod render;
 mod traffic;
 mod tts;
@@ -25,10 +28,12 @@ use tower_http::{cors::CorsLayer, services::ServeDir};
 
 use config::Settings;
 use curves::{builtin_presets, sample_curve};
-use db::{CustomCurveRecord, DbPool, SceneInput};
+use db::{CustomCurveRecord, DbPool, ProductContextRecord, SceneInput};
 use ffmpeg::{assemble_mp4, concat_wav_files, resolve_ffmpeg_executable};
+use hermes::{run_hermes_chat, HermesChatRequest};
 use kaggle_client::{check_kaggle_health, generate_llm_kaggle, generate_video_kaggle, KaggleLlmRequest, KaggleVideoRequest};
 use library::{ensure_storage_dirs, get_library_manifest, resolve_bgm_path, stickman_audio_dir, EXPRESSIONS_LIST, SCENES_3D_META};
+use mcp::handle_mcp_jsonrpc;
 use render::render_project_frames;
 use traffic::{generate_seo_metadata, TrafficOptimizeRequest};
 use tts::{generate_viral_script, generate_voice_audio, GEMINI_VOICES};
@@ -80,6 +85,31 @@ async fn main() {
             .unwrap_or_default()
     };
 
+    if db.list_products().await.map(|v| v.is_empty()).unwrap_or(false) {
+        let _ = db
+            .upsert_product(&ProductContextRecord {
+                slug: "1convite".to_string(),
+                name: "1Convite".to_string(),
+                summary: "Super App cristão com convites VIP, devocionais, comunidade e mentor 24h.".to_string(),
+                target_audience: "Jovens e adultos cristãos em redes sociais (Shorts, TikTok, Reels)".to_string(),
+                tone: "Storytelling envolvente, ritmo rápido, curiosidade e inspiração".to_string(),
+                cta_url: "https://1convite.com.br".to_string(),
+                updated_at: String::new(),
+            })
+            .await;
+        let _ = db
+            .upsert_product(&ProductContextRecord {
+                slug: "desafira".to_string(),
+                name: "Desafira".to_string(),
+                summary: "Estúdio Rust de criação de mídia 9:16 e distribuição automatizada de tráfego.".to_string(),
+                target_audience: "Criadores digitais, infoprodutores e gestores de tráfego".to_string(),
+                tone: "Direto, técnico, orientado a escala e automação".to_string(),
+                cta_url: "https://dezafira.com.br".to_string(),
+                updated_at: String::new(),
+            })
+            .await;
+    }
+
     let state = AppState {
         settings: settings.clone(),
         db,
@@ -102,11 +132,15 @@ async fn main() {
         .route("/kaggle/video", post(kaggle_video))
         .route("/kaggle/llm", post(kaggle_llm))
         .route("/traffic/optimize", post(optimize_traffic))
-        .route("/traffic/campaigns", get(list_traffic_campaigns).post(create_traffic_campaign));
+        .route("/traffic/campaigns", get(list_traffic_campaigns).post(create_traffic_campaign))
+        .route("/hermes/chat", post(hermes_chat))
+        .route("/hermes/history", get(hermes_history).delete(hermes_clear))
+        .route("/products", get(list_products).post(upsert_product));
 
     let mut app = Router::new()
         .route("/", get(studio_home))
         .route("/health", get(healthcheck))
+        .route("/mcp", post(mcp_endpoint))
         .nest("/api/v1", api_v1)
         .nest_service("/static", ServeDir::new(&settings.static_dir))
         .nest_service("/media", ServeDir::new(&settings.storage_dir));
@@ -150,6 +184,7 @@ async fn healthcheck(State(state): State<AppState>) -> Json<Value> {
         "blender_available": blender_ok,
         "ffmpeg_available": ffmpeg_ok,
         "google_api_configured": !eff.google_api_key.is_empty(),
+        "deepseek_configured": !eff.deepseek_api_key.is_empty(),
         "kaggle_worker_configured": !eff.kaggle_worker_url.is_empty(),
         "turso_configured": state.db.is_turso(),
         "r2_configured": !eff.r2_endpoint.is_empty(),
@@ -704,4 +739,86 @@ async fn create_traffic_campaign(
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(json!({ "id": id, "status": "queued" })))
+}
+
+async fn mcp_endpoint(State(state): State<AppState>, Json(body): Json<Value>) -> Json<Value> {
+    let eff = state.effective_settings().await;
+    Json(handle_mcp_jsonrpc(&eff, &state.db, &body).await)
+}
+
+async fn hermes_chat(
+    State(state): State<AppState>,
+    Json(body): Json<HermesChatRequest>,
+) -> ApiResult<Json<Value>> {
+    let eff = state.effective_settings().await;
+    let res = run_hermes_chat(&eff, &state.db, &body)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(serde_json::to_value(res).unwrap()))
+}
+
+async fn hermes_history(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let msgs = state
+        .db
+        .list_hermes_messages("default", 40)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({ "messages": msgs })))
+}
+
+async fn hermes_clear(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    state
+        .db
+        .clear_hermes_messages("default")
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({ "cleared": true })))
+}
+
+#[derive(Deserialize)]
+struct ProductUpsertRequest {
+    slug: String,
+    name: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    target_audience: String,
+    #[serde(default)]
+    tone: String,
+    #[serde(default)]
+    cta_url: String,
+}
+
+async fn list_products(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let products = state
+        .db
+        .list_products()
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({ "products": products })))
+}
+
+async fn upsert_product(
+    State(state): State<AppState>,
+    Json(body): Json<ProductUpsertRequest>,
+) -> ApiResult<Json<Value>> {
+    let slug = body.slug.trim().to_lowercase().replace(' ', "-");
+    if slug.is_empty() || body.name.trim().is_empty() {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Slug e nome do produto são obrigatórios."));
+    }
+    let rec = ProductContextRecord {
+        slug: slug.clone(),
+        name: body.name.trim().to_string(),
+        summary: body.summary,
+        target_audience: body.target_audience,
+        tone: body.tone,
+        cta_url: body.cta_url,
+        updated_at: String::new(),
+    };
+    state
+        .db
+        .upsert_product(&rec)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({ "ok": true, "slug": slug })))
 }

@@ -61,7 +61,18 @@ window.showToast = (msg) => {
       document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
       document.getElementById(`tab-${target}`).classList.add("active");
+      document.getElementById("left-sidebar")?.classList.remove("open");
     };
+  });
+
+  // Mobile drawers
+  document.getElementById("btn-mobile-menu")?.addEventListener("click", () => {
+    document.getElementById("left-sidebar")?.classList.toggle("open");
+    document.getElementById("hermes-panel")?.classList.remove("open");
+  });
+  document.getElementById("btn-mobile-hermes")?.addEventListener("click", () => {
+    document.getElementById("hermes-panel")?.classList.toggle("open");
+    document.getElementById("left-sidebar")?.classList.remove("open");
   });
 
   async function loadHealth() {
@@ -366,6 +377,153 @@ window.showToast = (msg) => {
     out.textContent = data.text || JSON.stringify(data, null, 2);
   });
 
+  async function loadProductsAndTraffic() {
+    try {
+      const [pRes, cRes] = await Promise.all([
+        fetch("/api/v1/products"),
+        fetch("/api/v1/traffic/campaigns"),
+      ]);
+      const pData = await pRes.json();
+      const cData = await cRes.json();
+
+      const pList = document.getElementById("products-list");
+      if (pList) {
+        const items = pData.products || [];
+        pList.innerHTML = items.length
+          ? items
+              .map(
+                (p) => `
+              <div style="border:1px solid var(--border);border-radius:6px;padding:10px;background:var(--bg);">
+                <strong>${p.name}</strong> <span class="muted" style="font-family:var(--font-mono);font-size:11px;">(${p.slug})</span>
+                <div class="muted" style="margin-top:4px;">${p.summary || ""}</div>
+              </div>`
+              )
+              .join("")
+          : `<p class="muted">Nenhum produto cadastrado.</p>`;
+      }
+
+      const cList = document.getElementById("campaigns-list");
+      if (cList) {
+        const camps = cData.campaigns || [];
+        cList.innerHTML = camps.length
+          ? camps
+              .map(
+                (c) => `
+              <div style="border:1px solid var(--border);border-radius:6px;padding:10px;background:var(--bg);">
+                <strong>${c.seo_title}</strong>
+                <div class="muted" style="font-family:var(--font-mono);font-size:11px;margin-top:4px;">${c.hashtags} · ${c.platforms}</div>
+              </div>`
+              )
+              .join("")
+          : `<p class="muted">Nenhuma campanha agendada ainda.</p>`;
+      }
+    } catch {}
+  }
+
+  document.getElementById("btn-save-product")?.addEventListener("click", async () => {
+    const body = {
+      slug: document.getElementById("prod-slug").value.trim(),
+      name: document.getElementById("prod-name").value.trim(),
+      target_audience: document.getElementById("prod-audience").value.trim(),
+      tone: document.getElementById("prod-tone").value.trim(),
+      cta_url: document.getElementById("prod-cta").value.trim(),
+      summary: document.getElementById("prod-summary").value.trim(),
+    };
+    const res = await fetch("/api/v1/products", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok) return window.showToast(data.detail || "Erro ao salvar produto.");
+    window.showToast("Produto salvo no Turso!");
+    loadProductsAndTraffic();
+  });
+
+  function appendHermesBubble(role, text, meta = "") {
+    const box = document.getElementById("hermes-messages");
+    if (!box) return;
+    const div = document.createElement("div");
+    div.className = `hm-msg ${role}`;
+    div.textContent = text;
+    if (meta) {
+      const m = document.createElement("div");
+      m.className = "hm-meta";
+      m.textContent = meta;
+      div.appendChild(m);
+    }
+    box.appendChild(div);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  async function loadHermesHistory() {
+    try {
+      const res = await fetch("/api/v1/hermes/history");
+      const data = await res.json();
+      const box = document.getElementById("hermes-messages");
+      if (!box) return;
+      box.innerHTML = "";
+      const msgs = data.messages || [];
+      if (!msgs.length) {
+        appendHermesBubble(
+          "assistant",
+          "Hermes pronto. Posso consultar seus produtos, criar roteiros, gerar vídeos/áudios no Kaggle GPU e agendar SEO.",
+          "laya + deepseek + mcp"
+        );
+        return;
+      }
+      msgs.forEach((m) => appendHermesBubble(m.role, m.content));
+    } catch {}
+  }
+
+  async function sendHermesMessage(customText = null) {
+    const input = document.getElementById("hermes-input");
+    const msg = (customText ?? input.value).trim();
+    if (!msg) return;
+    if (!customText) input.value = "";
+    appendHermesBubble("user", msg);
+
+    const sendBtn = document.getElementById("btn-hermes-send");
+    sendBtn.disabled = true;
+    sendBtn.textContent = "...";
+    try {
+      const res = await fetch("/api/v1/hermes/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: msg, session_id: "default" }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        appendHermesBubble("assistant", data.detail || "Erro ao falar com Hermes.");
+      } else {
+        const tools = (data.tools_executed || []).map((t) => t.tool).join(", ");
+        const meta = `${data.intent} · ${data.llm_engine}${tools ? " · MCP: " + tools : ""}`;
+        appendHermesBubble("assistant", data.reply, meta);
+        if (tools) {
+          loadProjects();
+          loadProductsAndTraffic();
+        }
+      }
+    } catch {
+      appendHermesBubble("assistant", "Falha de conexão com o servidor.");
+    } finally {
+      sendBtn.disabled = false;
+      sendBtn.textContent = "Enviar";
+    }
+  }
+
+  document.getElementById("btn-hermes-send")?.addEventListener("click", () => sendHermesMessage());
+  document.getElementById("hermes-input")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") sendHermesMessage();
+  });
+  document.getElementById("btn-hermes-clear")?.addEventListener("click", async () => {
+    await fetch("/api/v1/hermes/history", { method: "DELETE" });
+    loadHermesHistory();
+  });
+  document.querySelectorAll(".chip-btn").forEach((chip) => {
+    chip.addEventListener("click", () => sendHermesMessage(chip.dataset.prompt));
+  });
+
   (async () => {
     await loadHealth();
     libraryManifest = await window.CharacterBuilder.load();
@@ -375,5 +533,7 @@ window.showToast = (msg) => {
     await loadVoices();
     renderTimeline();
     await loadProjects();
+    await loadProductsAndTraffic();
+    await loadHermesHistory();
   })();
 })();

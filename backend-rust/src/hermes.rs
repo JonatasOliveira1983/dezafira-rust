@@ -1,0 +1,183 @@
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::config::Settings;
+use crate::db::DbPool;
+use crate::laya::classify_intent;
+use crate::mcp::{execute_mcp_tool, openai_tools_schema};
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct HermesChatRequest {
+    pub message: String,
+    #[serde(default = "default_session")]
+    pub session_id: String,
+}
+fn default_session() -> String {
+    "default".to_string()
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HermesToolTrace {
+    pub tool: String,
+    pub result: Value,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HermesChatResponse {
+    pub reply: String,
+    pub intent: String,
+    pub laya_engine: String,
+    pub llm_engine: String,
+    pub tools_executed: Vec<HermesToolTrace>,
+}
+
+pub async fn run_hermes_chat(
+    settings: &Settings,
+    db: &DbPool,
+    req: &HermesChatRequest,
+) -> Result<HermesChatResponse, String> {
+    let user_msg = req.message.trim();
+    if user_msg.is_empty() {
+        return Err("Mensagem vazia.".to_string());
+    }
+
+    let laya = classify_intent(settings, user_msg).await;
+    db.append_hermes_message(&req.session_id, "user", user_msg, "")
+        .await?;
+
+    // Fast-path deterministic greeting without burning DeepSeek tokens
+    if laya.intent == "saudacao" {
+        let reply = "Olá! Sou o Hermes, orquestrador do Desafira. Posso consultar seus produtos, criar roteiros virais 9:16, gerar clipes no Kaggle GPU (Wan2.1/LTX), gerar narração em PT-BR e otimizar SEO/tráfego. O que vamos produzir agora?".to_string();
+        db.append_hermes_message(&req.session_id, "assistant", &reply, "")
+            .await?;
+        return Ok(HermesChatResponse {
+            reply,
+            intent: laya.intent,
+            laya_engine: laya.engine,
+            llm_engine: "hermes-fast-path".to_string(),
+            tools_executed: Vec::new(),
+        });
+    }
+
+    let products = db.list_products().await.unwrap_or_default();
+    let products_ctx = if products.is_empty() {
+        "Nenhum produto cadastrado ainda.".to_string()
+    } else {
+        products
+            .iter()
+            .map(|p| format!("- {} ({}): {} | Público: {} | Tom: {}", p.name, p.slug, p.summary, p.target_audience, p.tone))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let system_prompt = format!(
+        "Você é o HERMES, orquestrador central de mídia e tráfego do sistema Desafira.\n\
+        Diretrizes:\n\
+        - Responda em português do Brasil de forma direta, técnica e sem emojis.\n\
+        - Intenção detectada pela Laya: {} (is_write={}).\n\
+        - Worker GPU Kaggle configurado: {}.\n\
+        - Produtos cadastrados (RAG):\n{}\n\
+        Use as ferramentas MCP disponíveis sempre que o usuário pedir para consultar produtos, checar GPU, criar roteiro, gerar vídeo no Kaggle, gerar áudio/voz, criar projeto ou otimizar SEO/tráfego.",
+        laya.intent,
+        laya.is_write,
+        !settings.kaggle_worker_url.is_empty(),
+        products_ctx
+    );
+
+    let history = db.list_hermes_messages(&req.session_id, 14).await.unwrap_or_default();
+    let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
+    for h in history {
+        if h.role == "user" || h.role == "assistant" {
+            messages.push(json!({ "role": h.role, "content": h.content }));
+        }
+    }
+
+    let mut tools_executed: Vec<HermesToolTrace> = Vec::new();
+    let tools = openai_tools_schema();
+
+    if !settings.deepseek_api_key.is_empty() {
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(90))
+            .build()
+            .map_err(|e| e.to_string())?;
+
+        for _round in 0..3 {
+            let payload = json!({
+                "model": settings.deepseek_model,
+                "messages": messages,
+                "tools": tools,
+                "temperature": 0.4,
+                "max_tokens": 1200
+            });
+
+            let resp = client
+                .post(&settings.deepseek_api_url)
+                .bearer_auth(&settings.deepseek_api_key)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| format!("Erro ao chamar DeepSeek API: {e}"))?;
+
+            let status = resp.status();
+            let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+            if !status.is_success() {
+                return Err(format!("DeepSeek retornou {status}: {body}"));
+            }
+
+            let msg = &body["choices"][0]["message"];
+            let tool_calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+
+            if tool_calls.is_empty() {
+                let reply = msg["content"]
+                    .as_str()
+                    .unwrap_or("Operação concluída.")
+                    .to_string();
+                let trace_json = serde_json::to_string(&tools_executed).unwrap_or_default();
+                db.append_hermes_message(&req.session_id, "assistant", &reply, &trace_json)
+                    .await?;
+                return Ok(HermesChatResponse {
+                    reply,
+                    intent: laya.intent,
+                    laya_engine: laya.engine,
+                    llm_engine: settings.deepseek_model.clone(),
+                    tools_executed,
+                });
+            }
+
+            messages.push(msg.clone());
+            for tc in tool_calls {
+                let tc_id = tc["id"].as_str().unwrap_or("call_1");
+                let fn_name = tc["function"]["name"].as_str().unwrap_or("");
+                let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
+                let args_val: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+
+                let tool_res = match execute_mcp_tool(settings, db, fn_name, &args_val).await {
+                    Ok(v) => v,
+                    Err(e) => json!({ "error": e }),
+                };
+                tools_executed.push(HermesToolTrace {
+                    tool: fn_name.to_string(),
+                    result: tool_res.clone(),
+                });
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "content": serde_json::to_string(&tool_res).unwrap_or_default()
+                }));
+            }
+        }
+    }
+
+    // Fallback when DEEPSEEK_API_KEY is not set
+    let fallback_reply = "DEEPSEEK_API_KEY não está configurada neste ambiente. Configure a chave para o Hermes orquestrar as ferramentas MCP.".to_string();
+    db.append_hermes_message(&req.session_id, "assistant", &fallback_reply, "")
+        .await?;
+    Ok(HermesChatResponse {
+        reply: fallback_reply,
+        intent: laya.intent,
+        laya_engine: laya.engine,
+        llm_engine: "none".to_string(),
+        tools_executed,
+    })
+}

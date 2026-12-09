@@ -17,6 +17,9 @@ pub struct Settings {
     pub port: u16,
     pub gemini_tts_model: String,
     pub gemini_text_model: String,
+    pub deepseek_api_key: String,
+    pub deepseek_api_url: String,
+    pub deepseek_model: String,
     pub kaggle_worker_url: String,
     pub turso_database_url: String,
     pub turso_auth_token: String,
@@ -85,6 +88,11 @@ impl Settings {
                 .unwrap_or_else(|_| "gemini-2.5-flash-preview-tts".to_string()),
             gemini_text_model: env::var("GEMINI_TEXT_MODEL")
                 .unwrap_or_else(|_| "gemini-2.5-flash".to_string()),
+            deepseek_api_key: env::var("DEEPSEEK_API_KEY").unwrap_or_default(),
+            deepseek_api_url: env::var("DEEPSEEK_API_URL")
+                .unwrap_or_else(|_| "https://api.deepseek.com/chat/completions".to_string()),
+            deepseek_model: env::var("DEEPSEEK_MODEL")
+                .unwrap_or_else(|_| "deepseek-chat".to_string()),
             kaggle_worker_url: env::var("KAGGLE_WORKER_URL")
                 .unwrap_or_default()
                 .trim_end_matches('/')

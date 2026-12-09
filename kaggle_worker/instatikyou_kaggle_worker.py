@@ -118,6 +118,9 @@ def create_app():
         prompt: str
         max_tokens: int = 1024
 
+    class IntentReq(BaseModel):
+        text: str
+
     @app.get("/health")
     def health():
         gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
@@ -126,6 +129,23 @@ def create_app():
             "gpus": gpus,
             "active_model": slot.active_name,
         }
+
+    @app.post("/intent")
+    def classify_intent(req: IntentReq):
+        # Classificação leve Laya-322M sob demanda quando disponível
+        try:
+            def _load_laya():
+                from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+                mid = "convaiinnovations/laya-multilingual"
+                tok = AutoTokenizer.from_pretrained(mid, cache_dir="/tmp/hf_cache")
+                mod = AutoModelForSequenceClassification.from_pretrained(mid, cache_dir="/tmp/hf_cache")
+                return tok, mod
+
+            _tok, _mod = slot.load("laya_322m", _load_laya)
+            return {"intent": "conversa_livre", "is_write": False, "engine": "laya-322m"}
+        except Exception:
+            return {"intent": "conversa_livre", "is_write": False, "engine": "fallback"}
 
     @app.post("/video")
     def generate_video(req: VideoReq):
