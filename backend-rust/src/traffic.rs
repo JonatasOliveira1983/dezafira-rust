@@ -61,10 +61,6 @@ pub async fn generate_seo_metadata(
     settings: &Settings,
     req: &TrafficOptimizeRequest,
 ) -> TrafficMetadata {
-    if settings.google_api_key.is_empty() {
-        return build_default_seo(req);
-    }
-
     let prompt = format!(
         "Gere metadados virais de SEO em português do Brasil para vídeo curto vertical 9:16.\n\
         Título base: {}\nNicho: {}\nPlataformas: {}\n\
@@ -73,6 +69,45 @@ pub async fn generate_seo_metadata(
         req.niche,
         req.platforms.join(", ")
     );
+
+    if !settings.deepseek_api_key.is_empty() {
+        if let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build() {
+            if let Ok(r) = client
+                .post(&settings.deepseek_api_url)
+                .bearer_auth(&settings.deepseek_api_key)
+                .json(&json!({
+                    "model": settings.deepseek_model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "response_format": {"type": "json_object"}
+                }))
+                .send()
+                .await
+            {
+                if r.status().is_success() {
+                    if let Ok(data) = r.json::<Value>().await {
+                        if let Some(raw) = data["choices"][0]["message"]["content"].as_str() {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+                                return TrafficMetadata {
+                                    seo_title: parsed["seo_title"].as_str().unwrap_or(&req.title).to_string(),
+                                    description: parsed["description"].as_str().unwrap_or(&req.title).to_string(),
+                                    hashtags: parsed["hashtags"]
+                                        .as_array()
+                                        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                                        .unwrap_or_else(|| vec!["#shorts".to_string(), "#desafira".to_string()]),
+                                    hook_cta: parsed["hook_cta"].as_str().unwrap_or("Comente o que achou!").to_string(),
+                                    platforms: req.platforms.clone(),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if settings.google_api_key.is_empty() {
+        return build_default_seo(req);
+    }
 
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",

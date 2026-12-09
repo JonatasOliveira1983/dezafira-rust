@@ -452,12 +452,32 @@ window.showToast = (msg) => {
     loadProductsAndTraffic();
   });
 
+  function formatHermesMarkdown(raw) {
+    const esc = (s) =>
+      String(s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    let html = esc(raw)
+      .replace(/^###\s+(.+)$/gm, "<strong>$1</strong>")
+      .replace(/^##\s+(.+)$/gm, "<strong>$1</strong>")
+      .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+      .replace(/`([^`]+)`/g, `<code style="font-family:var(--font-mono);background:rgba(255,255,255,0.08);padding:1px 4px;border-radius:3px;">$1</code>`)
+      .replace(/(\/media\/audio\/[^\s<]+\.wav)/g, `<a href="$1" target="_blank" style="color:#fff;text-decoration:underline;">$1</a><audio controls src="$1" style="width:100%;margin-top:6px;"></audio>`)
+      .replace(/(\/media\/renders\/[^\s<]+\.mp4)/g, `<a href="$1" target="_blank" style="color:#fff;text-decoration:underline;">$1</a>`);
+    return html;
+  }
+
   function appendHermesBubble(role, text, meta = "") {
     const box = document.getElementById("hermes-messages");
     if (!box) return;
     const div = document.createElement("div");
     div.className = `hm-msg ${role}`;
-    div.textContent = text;
+    if (role === "assistant") {
+      div.innerHTML = formatHermesMarkdown(text);
+    } else {
+      div.textContent = text;
+    }
     if (meta) {
       const m = document.createElement("div");
       m.className = "hm-meta";

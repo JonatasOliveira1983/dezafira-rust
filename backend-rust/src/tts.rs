@@ -74,13 +74,18 @@ pub async fn generate_voice_audio(
     filename_prefix: &str,
     prefer_kaggle: bool,
 ) -> Result<TtsResult, String> {
-    // Use Kaggle GPU Worker (VoiceStudio / Kokoro) when requested or when GOOGLE_API_KEY is unset
-    if (prefer_kaggle || settings.google_api_key.is_empty()) && !settings.kaggle_worker_url.is_empty() {
-        return generate_voice_via_kaggle(settings, text, voice_name, filename_prefix).await;
+    // Prioridade 1: Worker GPU do Kaggle (Kokoro-ONNX / VoiceStudio / Edge-TTS) sempre que configurado
+    if !settings.kaggle_worker_url.is_empty() && (prefer_kaggle || settings.google_api_key.is_empty() || true) {
+        if let Ok(res) = generate_voice_via_kaggle(settings, text, voice_name, filename_prefix).await {
+            return Ok(res);
+        }
+        if !prefer_kaggle && settings.google_api_key.is_empty() {
+            return Err("Kaggle Worker TTS indisponível e GOOGLE_API_KEY não configurada.".to_string());
+        }
     }
 
     if settings.google_api_key.is_empty() {
-        return Err("GOOGLE_API_KEY e KAGGLE_WORKER_URL não configuradas no .env.".to_string());
+        return Err("KAGGLE_WORKER_URL offline/não configurada e GOOGLE_API_KEY ausente.".to_string());
     }
 
     let prompt_text = format!(
@@ -226,7 +231,37 @@ pub async fn generate_viral_script(
         available_scenes_3d.join(", ")
     );
 
-    if settings.google_api_key.is_empty() && !settings.kaggle_worker_url.is_empty() {
+    if !settings.deepseek_api_key.is_empty() {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(45))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let resp = client
+            .post(&settings.deepseek_api_url)
+            .bearer_auth(&settings.deepseek_api_key)
+            .json(&json!({
+                "model": settings.deepseek_model,
+                "messages": [{"role": "user", "content": format!("{system_prompt}\n\nTema/Ideia: {topic}")}],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.6,
+                "max_tokens": 1400
+            }))
+            .send()
+            .await;
+        if let Ok(r) = resp {
+            if r.status().is_success() {
+                if let Ok(val) = r.json::<Value>().await {
+                    if let Some(txt) = val["choices"][0]["message"]["content"].as_str() {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(txt) {
+                            return Ok(parsed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !settings.kaggle_worker_url.is_empty() {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(180))
             .build()

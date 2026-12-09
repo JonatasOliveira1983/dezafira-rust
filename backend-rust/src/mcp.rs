@@ -45,13 +45,13 @@ pub fn mcp_tools_list() -> Value {
         },
         {
             "name": "generate_voice",
-            "description": "Gera narração em português do Brasil (.wav) via Gemini TTS ou Kaggle Edge-TTS.",
+            "description": "Gera narração em português do Brasil (.wav) usando Kokoro-ONNX / VoiceStudio no Kaggle GPU (padrão) ou Edge-TTS.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "text": { "type": "string", "description": "Texto da narração em PT-BR." },
-                    "voice_name": { "type": "string", "description": "Voz (Charon, Kore, Fenrir, Aoede, pt-BR-AntonioNeural)." },
-                    "use_kaggle": { "type": "boolean", "description": "Se true, usa o worker do Kaggle em vez do Gemini." }
+                    "voice_name": { "type": "string", "description": "Voz Kokoro PT-BR (pf_dora, pm_alex, pm_santa) ou Edge-TTS (pt-BR-AntonioNeural)." },
+                    "use_kaggle": { "type": "boolean", "description": "Padrão true (usa Kaggle Kokoro-ONNX/Edge-TTS sem depender do Gemini)." }
                 },
                 "required": ["text"]
             }
@@ -209,8 +209,8 @@ pub async fn execute_mcp_tool(
             let text = args["text"]
                 .as_str()
                 .ok_or_else(|| "Campo 'text' obrigatório".to_string())?;
-            let voice = args["voice_name"].as_str().unwrap_or("Charon");
-            let use_kaggle = args["use_kaggle"].as_bool().unwrap_or(false);
+            let voice = args["voice_name"].as_str().unwrap_or("pf_dora");
+            let use_kaggle = args["use_kaggle"].as_bool().unwrap_or(true);
             let res = generate_voice_audio(
                 settings,
                 text,

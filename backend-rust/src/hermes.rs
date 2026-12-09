@@ -77,8 +77,10 @@ pub async fn run_hermes_chat(
         - Responda em português do Brasil de forma direta, técnica e sem emojis.\n\
         - Intenção detectada pela Laya: {} (is_write={}).\n\
         - Worker GPU Kaggle configurado: {}.\n\
+        - Motores ativos: DeepSeek (roteiros/SEO/raciocínio), Kaggle GPU (Wan2.1, LTX-Video, Kokoro-ONNX PT-BR, Edge-TTS, Librosa), Openverse (B-roll gratuito) e Turso.\n\
+        - Não peça chave Gemini ao usuário: o sistema usa DeepSeek + Kaggle Kokoro-ONNX por padrão.\n\
         - Produtos cadastrados (RAG):\n{}\n\
-        Use as ferramentas MCP disponíveis sempre que o usuário pedir para consultar produtos, checar GPU, criar roteiro, gerar vídeo no Kaggle, gerar áudio/voz, criar projeto ou otimizar SEO/tráfego.",
+        Use as ferramentas MCP disponíveis sempre que o usuário pedir para consultar produtos, checar GPU, buscar imagens/áudios no Openverse, criar roteiro, gerar vídeo no Kaggle, gerar áudio/voz Kokoro, criar projeto ou otimizar SEO/tráfego.",
         laya.intent,
         laya.is_write,
         !settings.kaggle_worker_url.is_empty(),

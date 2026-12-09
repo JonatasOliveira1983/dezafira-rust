@@ -39,15 +39,11 @@ def install_dependencies():
         "imageio-ffmpeg",
         "huggingface_hub",
         "soundfile",
+        "kokoro-onnx",
+        "edge-tts",
+        "librosa",
     ]
     subprocess.check_call(["pip", "install", "-q", *core_pkgs])
-
-    # Pacotes opcionais (kokoro exige Python <3.13; fallback automático para edge-tts)
-    for opt_pkg in ["kokoro", "edge-tts", "llama-cpp-python"]:
-        try:
-            subprocess.check_call(["pip", "install", "-q", opt_pkg])
-        except subprocess.CalledProcessError as exc:
-            print(f"[aviso] {opt_pkg} ignorado nesta versão do Python: {exc}")
 
     cf_bin = Path("/tmp/cloudflared")
     if not cf_bin.exists():
@@ -213,26 +209,36 @@ def create_app():
         return Response(content=data, media_type="video/mp4")
 
     @app.post("/tts")
-    def generate_tts(req: TtsReq):
-        def _load_kokoro():
-            from kokoro import KPipeline
-
-            return KPipeline(lang_code="p")  # 'p' = Português
-
+    async def generate_tts(req: TtsReq):
+        # Prioridade 1: Kokoro-ONNX (compatível com Python 3.13, sem spacy)
         try:
-            pipeline = slot.load("kokoro_pt", _load_kokoro)
+            def _load_kokoro_onnx():
+                from huggingface_hub import hf_hub_download
+                from kokoro_onnx import Kokoro
+
+                model_p = hf_hub_download("hexgrad/Kokoro-82M", "kokoro-v1.0.onnx", cache_dir="/tmp/hf_cache")
+                voices_p = hf_hub_download("hexgrad/Kokoro-82M", "voices-v1.0.bin", cache_dir="/tmp/hf_cache")
+                return Kokoro(model_p, voices_p)
+
+            kokoro = slot.load("kokoro_onnx", _load_kokoro_onnx)
             voice_id = req.voice if req.voice.startswith(("pf_", "pm_")) else "pf_dora"
-            chunks = []
-            for _, _, audio in pipeline(req.text, voice=voice_id, speed=1.05):
-                chunks.append(audio)
-            if not chunks:
-                raise RuntimeError("Nenhum áudio gerado pelo Kokoro.")
-            full_audio = np.concatenate(chunks)
+            samples, sr = kokoro.create(req.text, voice=voice_id, speed=1.05, lang="pt-br")
             buf = io.BytesIO()
-            sf.write(buf, full_audio, 24000, format="WAV", subtype="PCM_16")
+            sf.write(buf, samples, sr, format="WAV", subtype="PCM_16")
             return Response(content=buf.getvalue(), media_type="audio/wav")
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except Exception:
+            import edge_tts
+
+            with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp_mp3:
+                mp3_path = tmp_mp3.name
+            wav_path = mp3_path.replace(".mp3", ".wav")
+            comm = edge_tts.Communicate(req.text, "pt-BR-AntonioNeural")
+            await comm.save(mp3_path)
+            subprocess.check_call(["ffmpeg", "-y", "-i", mp3_path, "-ar", "24000", "-ac", "1", wav_path])
+            data = Path(wav_path).read_bytes()
+            Path(mp3_path).unlink(missing_ok=True)
+            Path(wav_path).unlink(missing_ok=True)
+            return Response(content=data, media_type="audio/wav")
 
     @app.post("/llm")
     def generate_llm(req: LlmReq):
