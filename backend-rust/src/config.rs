@@ -30,6 +30,7 @@ pub struct Settings {
     pub mcp_client_tokens: String,
     pub mcp_rate_limit_per_min: usize,
     pub allow_unauthenticated_mcp: bool,
+    pub gdrive_root_folder_id: String,
 }
 
 fn find_root_dir() -> PathBuf {
@@ -119,6 +120,8 @@ impl Settings {
             allow_unauthenticated_mcp: env::var("ALLOW_UNAUTHENTICATED_MCP")
                 .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
                 .unwrap_or(false),
+            gdrive_root_folder_id: env::var("GDRIVE_ROOT_FOLDER_ID")
+                .unwrap_or_else(|_| "1L7n5pVv75oMZDqTg-rxbiOMetBdQDwJl".to_string()),
         }
     }
 }

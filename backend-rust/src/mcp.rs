@@ -171,6 +171,17 @@ pub fn mcp_tools_list() -> Value {
                     "limit": { "type": "integer", "description": "Quantidade máxima de projetos recentes (padrão 8)." }
                 }
             }
+        },
+        {
+            "name": "list_media_files",
+            "description": "Lista os arquivos de mídia disponíveis no Dezafira (audio, renders, sfx ou all) com public_url HTTPS, além do mapa oficial de pastas no Google Drive (Meu Drive/Dezafira/).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "category": { "type": "string", "enum": ["all", "audio", "renders", "sfx"], "description": "Categoria de mídia para listar (padrão 'all')." },
+                    "limit": { "type": "integer", "description": "Máximo de arquivos por categoria (padrão 20)." }
+                }
+            }
         }
     ])
 }
@@ -559,6 +570,75 @@ pub async fn execute_mcp_tool(
                 .collect();
             Ok(json!({ "projects": summary }))
         }
+        "list_media_files" => {
+            let category = args["category"].as_str().unwrap_or("all");
+            let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 100) as usize;
+            let cats: Vec<&str> = match category {
+                "audio" => vec!["audio"],
+                "renders" => vec!["renders"],
+                "sfx" => vec!["sfx"],
+                _ => vec!["audio", "renders", "sfx"],
+            };
+            let base = settings.public_base_url.trim_end_matches('/');
+            let mut files = Vec::new();
+            for cat in cats {
+                let dir = settings.storage_dir.join(cat);
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    let mut cat_files: Vec<_> = entries
+                        .filter_map(|e| e.ok())
+                        .filter(|e| e.path().is_file())
+                        .filter(|e| {
+                            e.file_name()
+                                .to_str()
+                                .map(|n| !n.starts_with('.'))
+                                .unwrap_or(false)
+                        })
+                        .collect();
+                    cat_files.sort_by_key(|e| {
+                        std::cmp::Reverse(
+                            e.metadata()
+                                .and_then(|m| m.modified())
+                                .ok(),
+                        )
+                    });
+                    for entry in cat_files.into_iter().take(limit) {
+                        let fname = entry.file_name().to_string_lossy().to_string();
+                        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        let rel = format!("/media/{cat}/{fname}");
+                        let pub_url = if base.is_empty() {
+                            rel.clone()
+                        } else {
+                            format!("{base}{rel}")
+                        };
+                        files.push(json!({
+                            "category": cat,
+                            "filename": fname,
+                            "size_bytes": size,
+                            "url": rel,
+                            "public_url": pub_url
+                        }));
+                    }
+                }
+            }
+            let drive_root_url = if settings.gdrive_root_folder_id.is_empty() {
+                String::new()
+            } else {
+                format!("https://drive.google.com/drive/folders/{}", settings.gdrive_root_folder_id)
+            };
+            Ok(json!({
+                "files": files,
+                "google_drive": {
+                    "root_folder_name": "Meu Drive/Dezafira",
+                    "root_folder_id": settings.gdrive_root_folder_id,
+                    "root_url": drive_root_url,
+                    "layout": {
+                        "vozes_referencia": "Meu Drive/Dezafira/vozes_referencia/",
+                        "produtos": "Meu Drive/Dezafira/produtos/<slug>/{roteiros, audios, videos, fotos, sfx}",
+                        "biblioteca": "Meu Drive/Dezafira/biblioteca/"
+                    }
+                }
+            }))
+        }
         _ => Err(format!("Ferramenta MCP desconhecida: {name}")),
     }
 }
@@ -603,6 +683,24 @@ pub async fn handle_mcp_jsonrpc(settings: &Settings, db: &DbPool, body: &Value) 
         "initialize" => {
             let requested = body["params"]["protocolVersion"].as_str();
             let negotiated = negotiate_protocol_version(requested);
+            let drive_hint = if settings.gdrive_root_folder_id.is_empty() {
+                "Meu Drive/Dezafira/".to_string()
+            } else {
+                format!(
+                    "Meu Drive/Dezafira/ (https://drive.google.com/drive/folders/{})",
+                    settings.gdrive_root_folder_id
+                )
+            };
+            let instructions = format!(
+                "Dezafira Studio MCP (v2.2.0). \
+                Armazenamento oficial compartilhado no Google Drive: {drive_hint}. \
+                Estrutura padrão de pastas: \
+                - Vozes de referência: Dezafira/vozes_referencia/ \
+                - Por produto/campanha: Dezafira/produtos/<slug>/ com subpastas roteiros/, audios/, videos/, fotos/, sfx/ (ex: Dezafira/produtos/camera-lampada/audios/). \
+                - Assets reutilizáveis: Dezafira/biblioteca/. \
+                Mídias geradas nesta sessão também ficam disponíveis via HTTPS em /media/{{audio,renders,sfx}}/ (use a tool list_media_files para consultar). \
+                Antes de chamar generate_voice ou kaggle_generate_video, consulte check_kaggle_gpu; se o worker estiver offline, o operador pode iniciar o notebook Dezafira-Rust GPU Worker no Kaggle sob demanda."
+            );
             McpDispatchResult {
                 response: Some(json!({
                     "jsonrpc": "2.0",
@@ -610,7 +708,8 @@ pub async fn handle_mcp_jsonrpc(settings: &Settings, db: &DbPool, body: &Value) 
                     "result": {
                         "protocolVersion": negotiated,
                         "serverInfo": { "name": "desafira-mcp", "version": "2.2.0" },
-                        "capabilities": { "tools": { "listChanged": false } }
+                        "capabilities": { "tools": { "listChanged": false } },
+                        "instructions": instructions
                     }
                 })),
                 protocol_version: Some(negotiated),
