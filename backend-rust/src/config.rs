@@ -11,7 +11,6 @@ pub struct Settings {
     pub static_dir: PathBuf,
     pub db_path: PathBuf,
     pub google_api_key: String,
-    pub blender_path: String,
     pub ffmpeg_path: String,
     pub host: String,
     pub port: u16,
@@ -27,6 +26,10 @@ pub struct Settings {
     pub r2_bucket: String,
     pub postiz_api_url: String,
     pub postiz_api_key: String,
+    pub public_base_url: String,
+    pub mcp_client_tokens: String,
+    pub mcp_rate_limit_per_min: usize,
+    pub allow_unauthenticated_mcp: bool,
 }
 
 fn find_root_dir() -> PathBuf {
@@ -76,8 +79,6 @@ impl Settings {
             static_dir,
             db_path,
             google_api_key: env::var("GOOGLE_API_KEY").unwrap_or_default(),
-            blender_path: env::var("BLENDER_PATH")
-                .unwrap_or_else(|_| r"C:\Program Files\Blender Foundation\Blender 5.3\blender.exe".to_string()),
             ffmpeg_path: env::var("FFMPEG_PATH").unwrap_or_else(|_| "ffmpeg".to_string()),
             host: env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
             port: env::var("PORT")
@@ -106,6 +107,18 @@ impl Settings {
                 .trim_end_matches('/')
                 .to_string(),
             postiz_api_key: env::var("POSTIZ_API_KEY").unwrap_or_default(),
+            public_base_url: env::var("PUBLIC_BASE_URL")
+                .unwrap_or_default()
+                .trim_end_matches('/')
+                .to_string(),
+            mcp_client_tokens: env::var("MCP_CLIENT_TOKENS").unwrap_or_default(),
+            mcp_rate_limit_per_min: env::var("MCP_RATE_LIMIT_PER_MIN")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(30),
+            allow_unauthenticated_mcp: env::var("ALLOW_UNAUTHENTICATED_MCP")
+                .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false),
         }
     }
 }

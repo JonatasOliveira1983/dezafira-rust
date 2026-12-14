@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Desafira — Estúdio de Mídia &amp; Tráfego 9:16</title>
+  <title>Desafira Studio — Editor Multi-Faixa 9:16 &amp; 16:9</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23ffffff'%3E%3Cpolygon points='6 4 20 12 6 20 6 4'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/css/studio.css?v=2.0.3" />
+  <link rel="stylesheet" href="/static/css/studio.css?v=2.1.0" />
 </head>
 <body>
   <header class="mobile-topbar">
@@ -30,7 +30,11 @@
 
         <div class="nav-section-label">Estúdio</div>
         <nav class="tabs" id="main-tabs">
-          <button class="tab-btn active" data-tab="results">
+          <button class="tab-btn active" data-tab="timeline">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="2" y="4" width="20" height="12" rx="2"/><line x1="2" y1="20" x2="22" y2="20"/><line x1="7" y1="18" x2="7" y2="22"/><line x1="15" y1="18" x2="15" y2="22"/></svg>
+            Timeline Studio
+          </button>
+          <button class="tab-btn" data-tab="results">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
             Resultados
           </button>
@@ -75,12 +79,91 @@
 
     <!-- CENTER WORKSPACE -->
     <main class="workspace">
-      <!-- TAB 1: RESULTADOS -->
-      <section class="tab-panel active" id="tab-results">
+      <!-- TAB 0: TIMELINE STUDIO (CAPCUT + BACKLOT) -->
+      <section class="tab-panel active" id="tab-timeline">
         <div class="panel-header">
           <div>
-            <h1>Galeria de Vídeos (1080×1920)</h1>
-            <p>Acompanhe renders, reproduza clipes verticais e baixe o MP4 final.</p>
+            <h1>Timeline Studio (9:16 &amp; 16:9)</h1>
+            <p>Preview do vídeo acima e faixas multi-pista embaixo. Tudo que o Hermes gera aparece aqui ao vivo.</p>
+          </div>
+          <div class="row-gap">
+            <select id="tl-project-select" style="min-width:220px;"></select>
+            <span id="tl-format-badge" class="hermes-badge">9:16</span>
+            <button class="btn btn-outline" id="btn-tl-refresh">Atualizar</button>
+            <button class="btn btn-gold" id="btn-tl-render">Exportar MP4</button>
+          </div>
+        </div>
+
+        <div class="tl-upper-grid">
+          <div class="card tl-preview-card">
+            <div class="tl-preview-stage" id="tl-preview-stage">
+              <video id="tl-preview-video" controls class="hidden"></video>
+              <div id="tl-preview-placeholder" class="tl-preview-placeholder">
+                <span id="tl-preview-title">Selecione ou crie um projeto</span>
+                <small id="tl-preview-sub" class="muted">As faixas abaixo compõem o vídeo final em CPU via FFmpeg.</small>
+              </div>
+            </div>
+          </div>
+
+          <div class="card tl-tools-card">
+            <h3>Adicionar na Timeline</h3>
+            <div class="tl-tool-block">
+              <label>Efeito Sonoro (Earshot CPU)</label>
+              <div class="row-gap">
+                <input type="text" id="tl-sfx-prompt" placeholder="Ex: cinematic whoosh transition" />
+                <button class="btn btn-outline" id="btn-tl-add-sfx">+ SFX</button>
+              </div>
+            </div>
+
+            <div class="tl-tool-block">
+              <label>Mídia Aberta (Openverse)</label>
+              <div class="row-gap">
+                <input type="text" id="tl-ov-query" placeholder="Ex: sunrise mountain" />
+                <select id="tl-ov-type" style="max-width:110px;">
+                  <option value="images">Imagens</option>
+                  <option value="audio">Áudio</option>
+                </select>
+                <button class="btn btn-outline" id="btn-tl-ov-search">Buscar</button>
+              </div>
+              <div id="tl-ov-results" class="tl-ov-results"></div>
+            </div>
+
+            <div class="tl-tool-block">
+              <label>Legenda / Cartão de Texto</label>
+              <div class="row-gap">
+                <input type="text" id="tl-cap-text" placeholder="Texto da legenda..." />
+                <button class="btn btn-outline" id="btn-tl-add-cap">+ Legenda</button>
+              </div>
+            </div>
+
+            <div id="tl-clip-inspector" class="tl-clip-inspector hidden">
+              <strong id="tl-insp-title">Clipe selecionado</strong>
+              <div class="form-grid" style="margin-top:8px;">
+                <label>Início (ms) <input type="number" id="tl-insp-start" step="100" min="0" /></label>
+                <label>Duração (ms) <input type="number" id="tl-insp-dur" step="100" min="200" /></label>
+                <label>Volume <input type="number" id="tl-insp-vol" step="0.1" min="0" max="2" /></label>
+                <label>Rótulo <input type="text" id="tl-insp-label" /></label>
+              </div>
+              <div class="row-gap" style="margin-top:8px;">
+                <button class="btn btn-gold btn-sm" id="btn-tl-insp-save">Salvar Clipe</button>
+                <button class="btn btn-outline btn-sm" id="btn-tl-insp-del">Remover</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card tl-tracks-card">
+          <div class="tl-ruler" id="tl-ruler"></div>
+          <div class="tl-tracks" id="tl-tracks"></div>
+        </div>
+      </section>
+
+      <!-- TAB 1: RESULTADOS -->
+      <section class="tab-panel" id="tab-results">
+        <div class="panel-header">
+          <div>
+            <h1>Galeria de Vídeos (9:16 &amp; 16:9)</h1>
+            <p>Acompanhe renders, reproduza clipes verticais ou horizontais e baixe o MP4 final.</p>
           </div>
           <button class="btn btn-gold" id="btn-refresh-projects">Atualizar Lista</button>
         </div>
@@ -92,7 +175,7 @@
         <div class="panel-header">
           <div>
             <h1>Biblioteca Visual &amp; Montador 2D/3D</h1>
-            <p>Personagens 2D em camadas, 26 expressões faciais e cenários 3D Blender EEVEE.</p>
+            <p>Personagens 2D em camadas, 26 expressões faciais e cenários 3D nativos em Rust.</p>
           </div>
         </div>
         <div class="library-layout">
@@ -185,7 +268,15 @@
 
         <div class="card project-meta-bar">
           <input type="text" id="project-title" placeholder="Título do vídeo" style="flex:1;min-width:200px;" />
-          <select id="bgm-select" style="max-width:240px;"></select>
+          <select id="project-aspect" style="max-width:170px;">
+            <option value="9:16">9:16 Vertical (Reels/Shorts)</option>
+            <option value="16:9">16:9 Horizontal (YouTube)</option>
+          </select>
+          <select id="project-mode" style="max-width:150px;">
+            <option value="short">Modo Curto</option>
+            <option value="long">Modo Longo</option>
+          </select>
+          <select id="bgm-select" style="max-width:220px;"></select>
           <button class="btn btn-outline" id="btn-add-scene">+ Cena</button>
           <button class="btn btn-gold" id="btn-create-render">Criar &amp; Renderizar MP4</button>
         </div>
@@ -329,6 +420,7 @@
   <div id="toast" class="toast hidden"></div>
   <script src="/static/js/curves_editor.js?v=2.0.3"></script>
   <script src="/static/js/character_builder.js?v=2.0.3"></script>
-  <script src="/static/js/app.js?v=2.0.4"></script>
+  <script src="/static/js/timeline_studio.js?v=2.1.0"></script>
+  <script src="/static/js/app.js?v=2.1.0"></script>
 </body>
 </html>

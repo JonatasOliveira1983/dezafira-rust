@@ -41,6 +41,9 @@ pub struct SceneRecord {
     pub audio_path: String,
 }
 
+fn default_aspect_ratio() -> String { "9:16".to_string() }
+fn default_pipeline_mode() -> String { "short".to_string() }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProjectRecord {
     pub id: i64,
@@ -51,12 +54,56 @@ pub struct ProjectRecord {
     pub voice_style: String,
     pub bgm_id: String,
     pub duration_seconds: f64,
+    #[serde(default = "default_aspect_ratio")]
+    pub aspect_ratio: String,
+    #[serde(default = "default_pipeline_mode")]
+    pub pipeline_mode: String,
     pub video_url: String,
     pub output_video_path: String,
     pub error_message: String,
     pub created_at: String,
     pub scenes: Vec<SceneRecord>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TimelineClipRecord {
+    pub id: i64,
+    pub project_id: i64,
+    pub track: String,
+    pub label: String,
+    pub source_path: String,
+    pub source_url: String,
+    pub start_ms: i64,
+    pub duration_ms: i64,
+    pub trim_start_ms: i64,
+    pub volume: f64,
+    pub meta_json: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct TimelineClipInput {
+    pub track: String,
+    pub label: String,
+    #[serde(default)]
+    pub source_path: String,
+    #[serde(default)]
+    pub source_url: String,
+    #[serde(default)]
+    pub start_ms: i64,
+    #[serde(default = "default_clip_duration_ms")]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub trim_start_ms: i64,
+    #[serde(default = "default_clip_volume")]
+    pub volume: f64,
+    #[serde(default = "default_meta_json")]
+    pub meta_json: String,
+}
+
+fn default_clip_duration_ms() -> i64 { 3000 }
+fn default_clip_volume() -> f64 { 1.0 }
+fn default_meta_json() -> String { "{}".to_string() }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CustomCurveRecord {
@@ -237,6 +284,20 @@ const SCHEMA_STATEMENTS: &[&str] = &[
         estimated_cost_usd FLOAT DEFAULT 0.0,
         last_used VARCHAR(40) DEFAULT ''
     )",
+    "CREATE TABLE IF NOT EXISTS timeline_clips (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER NOT NULL REFERENCES video_projects(id) ON DELETE CASCADE,
+        track VARCHAR(30) NOT NULL,
+        label VARCHAR(240) NOT NULL,
+        source_path VARCHAR(500) DEFAULT '',
+        source_url VARCHAR(500) DEFAULT '',
+        start_ms INTEGER DEFAULT 0,
+        duration_ms INTEGER DEFAULT 3000,
+        trim_start_ms INTEGER DEFAULT 0,
+        volume FLOAT DEFAULT 1.0,
+        meta_json TEXT DEFAULT '{}',
+        created_at DATETIME
+    )",
 ];
 
 fn hrana_text(s: &str) -> Value {
@@ -371,15 +432,25 @@ impl DbPool {
     }
 
     async fn init_schema(&self) -> Result<(), String> {
+        let migrations = [
+            "ALTER TABLE video_projects ADD COLUMN aspect_ratio VARCHAR(16) DEFAULT '9:16'",
+            "ALTER TABLE video_projects ADD COLUMN pipeline_mode VARCHAR(24) DEFAULT 'short'",
+        ];
         if let Some(ref turso) = self.turso {
             for stmt in SCHEMA_STATEMENTS {
                 turso.exec(stmt, vec![]).await?;
+            }
+            for mig in migrations {
+                let _ = turso.exec(mig, vec![]).await;
             }
             return Ok(());
         }
         let conn = self.local.as_ref().unwrap().lock().unwrap();
         for stmt in SCHEMA_STATEMENTS {
             conn.execute_batch(stmt).map_err(|e| e.to_string())?;
+        }
+        for mig in migrations {
+            let _ = conn.execute_batch(mig);
         }
         Ok(())
     }
@@ -577,7 +648,8 @@ impl DbPool {
         let sql = "SELECT id, title, COALESCE(style, 'rick-clips-2d3d'), COALESCE(status, 'draft'),
                           COALESCE(voice_name, 'Charon'), COALESCE(voice_style, ''), COALESCE(bgm_id, 'bgm-carefree'),
                           COALESCE(duration_seconds, 0.0), COALESCE(output_video_path, ''),
-                          COALESCE(error_message, ''), COALESCE(created_at, '')
+                          COALESCE(error_message, ''), COALESCE(created_at, ''),
+                          COALESCE(aspect_ratio, '9:16'), COALESCE(pipeline_mode, 'short')
                    FROM video_projects ORDER BY created_at DESC, id DESC";
 
         if let Some(ref turso) = self.turso {
@@ -606,6 +678,8 @@ impl DbPool {
                     voice_style: cell_str(&r[5]),
                     bgm_id: cell_str(&r[6]),
                     duration_seconds: cell_f64(&r[7]),
+                    aspect_ratio: cell_str(&r[11]),
+                    pipeline_mode: cell_str(&r[12]),
                     video_url,
                     output_video_path,
                     error_message: cell_str(&r[9]),
@@ -639,6 +713,8 @@ impl DbPool {
                     voice_style: row.get(5)?,
                     bgm_id: row.get(6)?,
                     duration_seconds: row.get(7)?,
+                    aspect_ratio: row.get(11)?,
+                    pipeline_mode: row.get(12)?,
                     video_url,
                     output_video_path,
                     error_message: row.get(9)?,
@@ -658,7 +734,8 @@ impl DbPool {
         let sql = "SELECT id, title, COALESCE(style, 'rick-clips-2d3d'), COALESCE(status, 'draft'),
                           COALESCE(voice_name, 'Charon'), COALESCE(voice_style, ''), COALESCE(bgm_id, 'bgm-carefree'),
                           COALESCE(duration_seconds, 0.0), COALESCE(output_video_path, ''),
-                          COALESCE(error_message, ''), COALESCE(created_at, '')
+                          COALESCE(error_message, ''), COALESCE(created_at, ''),
+                          COALESCE(aspect_ratio, '9:16'), COALESCE(pipeline_mode, 'short')
                    FROM video_projects WHERE id = ?1";
 
         if let Some(ref turso) = self.turso {
@@ -687,6 +764,8 @@ impl DbPool {
                 voice_style: cell_str(&r[5]),
                 bgm_id: cell_str(&r[6]),
                 duration_seconds: cell_f64(&r[7]),
+                aspect_ratio: cell_str(&r[11]),
+                pipeline_mode: cell_str(&r[12]),
                 video_url,
                 output_video_path,
                 error_message: cell_str(&r[9]),
@@ -718,6 +797,8 @@ impl DbPool {
                     voice_style: row.get(5)?,
                     bgm_id: row.get(6)?,
                     duration_seconds: row.get(7)?,
+                    aspect_ratio: row.get(11)?,
+                    pipeline_mode: row.get(12)?,
                     video_url,
                     output_video_path,
                     error_message: row.get(9)?,
@@ -742,6 +823,30 @@ impl DbPool {
         bgm_id: &str,
         scenes: &[SceneInput],
     ) -> Result<ProjectRecord, String> {
+        self.create_project_with_format(
+            title,
+            style,
+            voice_name,
+            voice_style,
+            bgm_id,
+            "9:16",
+            "short",
+            scenes,
+        )
+        .await
+    }
+
+    pub async fn create_project_with_format(
+        &self,
+        title: &str,
+        style: &str,
+        voice_name: &str,
+        voice_style: &str,
+        bgm_id: &str,
+        aspect_ratio: &str,
+        pipeline_mode: &str,
+        scenes: &[SceneInput],
+    ) -> Result<ProjectRecord, String> {
         let now = Utc::now().to_rfc3339();
         let script_text: String = scenes
             .iter()
@@ -753,8 +858,8 @@ impl DbPool {
         if let Some(ref turso) = self.turso {
             let res = turso
                 .exec(
-                    "INSERT INTO video_projects (title, style, status, voice_name, voice_style, bgm_id, script_text, output_video_path, duration_seconds, error_message, created_at, updated_at)
-                     VALUES (?1, ?2, 'draft', ?3, ?4, ?5, ?6, '', 0.0, '', ?7, ?7)",
+                    "INSERT INTO video_projects (title, style, status, voice_name, voice_style, bgm_id, script_text, output_video_path, duration_seconds, error_message, created_at, updated_at, aspect_ratio, pipeline_mode)
+                     VALUES (?1, ?2, 'draft', ?3, ?4, ?5, ?6, '', 0.0, '', ?7, ?7, ?8, ?9)",
                     vec![
                         hrana_text(title),
                         hrana_text(style),
@@ -763,6 +868,8 @@ impl DbPool {
                         hrana_text(bgm_id),
                         hrana_text(&script_text),
                         hrana_text(&now),
+                        hrana_text(aspect_ratio),
+                        hrana_text(pipeline_mode),
                     ],
                 )
                 .await?;
@@ -805,9 +912,9 @@ impl DbPool {
             let mut conn = self.local.as_ref().unwrap().lock().unwrap();
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             tx.execute(
-                "INSERT INTO video_projects (title, style, status, voice_name, voice_style, bgm_id, script_text, output_video_path, duration_seconds, error_message, created_at, updated_at)
-                 VALUES (?1, ?2, 'draft', ?3, ?4, ?5, ?6, '', 0.0, '', ?7, ?7)",
-                params![title, style, voice_name, voice_style, bgm_id, script_text, now],
+                "INSERT INTO video_projects (title, style, status, voice_name, voice_style, bgm_id, script_text, output_video_path, duration_seconds, error_message, created_at, updated_at, aspect_ratio, pipeline_mode)
+                 VALUES (?1, ?2, 'draft', ?3, ?4, ?5, ?6, '', 0.0, '', ?7, ?7, ?8, ?9)",
+                params![title, style, voice_name, voice_style, bgm_id, script_text, now, aspect_ratio, pipeline_mode],
             )
             .map_err(|e| e.to_string())?;
             let pid = tx.last_insert_rowid();
@@ -1340,5 +1447,191 @@ impl DbPool {
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub async fn list_timeline_clips(&self, project_id: i64) -> Result<Vec<TimelineClipRecord>, String> {
+        let sql = "SELECT id, project_id, track, label, COALESCE(source_path, ''), COALESCE(source_url, ''),
+                          start_ms, duration_ms, trim_start_ms, volume, COALESCE(meta_json, '{}'), COALESCE(created_at, '')
+                   FROM timeline_clips WHERE project_id = ?1 ORDER BY start_ms ASC, id ASC";
+        if let Some(ref turso) = self.turso {
+            let res = turso.exec(sql, vec![hrana_int(project_id)]).await?;
+            let rows = res["rows"].as_array().cloned().unwrap_or_default();
+            return Ok(rows
+                .into_iter()
+                .map(|r| TimelineClipRecord {
+                    id: cell_i64(&r[0]),
+                    project_id: cell_i64(&r[1]),
+                    track: cell_str(&r[2]),
+                    label: cell_str(&r[3]),
+                    source_path: cell_str(&r[4]),
+                    source_url: cell_str(&r[5]),
+                    start_ms: cell_i64(&r[6]),
+                    duration_ms: cell_i64(&r[7]),
+                    trim_start_ms: cell_i64(&r[8]),
+                    volume: cell_f64(&r[9]),
+                    meta_json: cell_str(&r[10]),
+                    created_at: cell_str(&r[11]),
+                })
+                .collect());
+        }
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![project_id], |row| {
+                Ok(TimelineClipRecord {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    track: row.get(2)?,
+                    label: row.get(3)?,
+                    source_path: row.get(4)?,
+                    source_url: row.get(5)?,
+                    start_ms: row.get(6)?,
+                    duration_ms: row.get(7)?,
+                    trim_start_ms: row.get(8)?,
+                    volume: row.get(9)?,
+                    meta_json: row.get(10)?,
+                    created_at: row.get(11)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub async fn add_timeline_clip(
+        &self,
+        project_id: i64,
+        input: &TimelineClipInput,
+    ) -> Result<TimelineClipRecord, String> {
+        let now = Utc::now().to_rfc3339();
+        if let Some(ref turso) = self.turso {
+            let res = turso
+                .exec(
+                    "INSERT INTO timeline_clips (project_id, track, label, source_path, source_url, start_ms, duration_ms, trim_start_ms, volume, meta_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    vec![
+                        hrana_int(project_id),
+                        hrana_text(&input.track),
+                        hrana_text(&input.label),
+                        hrana_text(&input.source_path),
+                        hrana_text(&input.source_url),
+                        hrana_int(input.start_ms),
+                        hrana_int(input.duration_ms.max(100)),
+                        hrana_int(input.trim_start_ms.max(0)),
+                        hrana_float(input.volume.clamp(0.0, 2.0)),
+                        hrana_text(&input.meta_json),
+                        hrana_text(&now),
+                    ],
+                )
+                .await?;
+            let clip_id = res["last_insert_rowid"]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .or_else(|| res["last_insert_rowid"].as_i64())
+                .unwrap_or(0);
+            return Ok(TimelineClipRecord {
+                id: clip_id,
+                project_id,
+                track: input.track.clone(),
+                label: input.label.clone(),
+                source_path: input.source_path.clone(),
+                source_url: input.source_url.clone(),
+                start_ms: input.start_ms,
+                duration_ms: input.duration_ms.max(100),
+                trim_start_ms: input.trim_start_ms.max(0),
+                volume: input.volume.clamp(0.0, 2.0),
+                meta_json: input.meta_json.clone(),
+                created_at: now,
+            });
+        }
+
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        conn.execute(
+            "INSERT INTO timeline_clips (project_id, track, label, source_path, source_url, start_ms, duration_ms, trim_start_ms, volume, meta_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                project_id,
+                input.track,
+                input.label,
+                input.source_path,
+                input.source_url,
+                input.start_ms,
+                input.duration_ms.max(100),
+                input.trim_start_ms.max(0),
+                input.volume.clamp(0.0, 2.0),
+                input.meta_json,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let clip_id = conn.last_insert_rowid();
+        Ok(TimelineClipRecord {
+            id: clip_id,
+            project_id,
+            track: input.track.clone(),
+            label: input.label.clone(),
+            source_path: input.source_path.clone(),
+            source_url: input.source_url.clone(),
+            start_ms: input.start_ms,
+            duration_ms: input.duration_ms.max(100),
+            trim_start_ms: input.trim_start_ms.max(0),
+            volume: input.volume.clamp(0.0, 2.0),
+            meta_json: input.meta_json.clone(),
+            created_at: now,
+        })
+    }
+
+    pub async fn update_timeline_clip(
+        &self,
+        clip_id: i64,
+        start_ms: Option<i64>,
+        duration_ms: Option<i64>,
+        volume: Option<f64>,
+        label: Option<&str>,
+    ) -> Result<(), String> {
+        let sql = "UPDATE timeline_clips
+                   SET start_ms = COALESCE(?1, start_ms),
+                       duration_ms = COALESCE(?2, duration_ms),
+                       volume = COALESCE(?3, volume),
+                       label = COALESCE(?4, label)
+                   WHERE id = ?5";
+        if let Some(ref turso) = self.turso {
+            turso
+                .exec(
+                    sql,
+                    vec![
+                        start_ms.map(hrana_int).unwrap_or_else(|| json!({"type":"null"})),
+                        duration_ms.map(|d| hrana_int(d.max(100))).unwrap_or_else(|| json!({"type":"null"})),
+                        volume.map(|v| hrana_float(v.clamp(0.0, 2.0))).unwrap_or_else(|| json!({"type":"null"})),
+                        label.map(hrana_text).unwrap_or_else(|| json!({"type":"null"})),
+                        hrana_int(clip_id),
+                    ],
+                )
+                .await?;
+            return Ok(());
+        }
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        conn.execute(
+            sql,
+            params![
+                start_ms,
+                duration_ms.map(|d| d.max(100)),
+                volume.map(|v| v.clamp(0.0, 2.0)),
+                label,
+                clip_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn delete_timeline_clip(&self, clip_id: i64) -> Result<(), String> {
+        let sql = "DELETE FROM timeline_clips WHERE id = ?1";
+        if let Some(ref turso) = self.turso {
+            turso.exec(sql, vec![hrana_int(clip_id)]).await?;
+            return Ok(());
+        }
+        let conn = self.local.as_ref().unwrap().lock().unwrap();
+        conn.execute(sql, params![clip_id]).map_err(|e| e.to_string())?;
+        Ok(())
     }
 }

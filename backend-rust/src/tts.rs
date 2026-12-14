@@ -23,6 +23,15 @@ pub const GEMINI_VOICES: &[VoiceInfo] = &[
     VoiceInfo { id: "Zephyr", label: "Zephyr (Leve / Narrativa)", gender: "F" },
 ];
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct KaggleVoiceOptions {
+    pub engine: Option<String>,
+    pub reference_audio_path: Option<String>,
+    pub reference_text: Option<String>,
+    pub style_prompt: Option<String>,
+    pub output_path: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TtsResult {
     pub audio_path: String,
@@ -163,25 +172,55 @@ pub async fn generate_voice_audio(
     })
 }
 
-async fn generate_voice_via_kaggle(
+pub async fn generate_voice_via_kaggle_ext(
     settings: &Settings,
     text: &str,
     voice_name: &str,
     filename_prefix: &str,
+    opts: &KaggleVoiceOptions,
 ) -> Result<TtsResult, String> {
-    let url = format!("{}/tts", settings.kaggle_worker_url);
+    if settings.kaggle_worker_url.is_empty() {
+        return Err("KAGGLE_WORKER_URL não configurada.".to_string());
+    }
+    let url = format!("{}/tts", settings.kaggle_worker_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(180))
+        .timeout(std::time::Duration::from_secs(300))
         .build()
         .map_err(|e| e.to_string())?;
 
+    let mut payload = json!({
+        "text": text.trim(),
+        "voice": voice_name,
+        "language": "pt",
+        "engine": opts.engine.as_deref().unwrap_or("auto")
+    });
+
+    if let Some(ref ref_path_str) = opts.reference_audio_path {
+        let p = PathBuf::from(ref_path_str);
+        let bytes = std::fs::read(&p)
+            .map_err(|e| format!("Falha ao ler áudio de referência '{}': {e}", p.display()))?;
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("wav")
+            .to_lowercase();
+        payload["reference_audio_b64"] = json!(BASE64.encode(&bytes));
+        payload["reference_audio_ext"] = json!(ext);
+    }
+    if let Some(ref rt) = opts.reference_text {
+        if !rt.trim().is_empty() {
+            payload["reference_text"] = json!(rt.trim());
+        }
+    }
+    if let Some(ref sp) = opts.style_prompt {
+        if !sp.trim().is_empty() {
+            payload["style_prompt"] = json!(sp.trim());
+        }
+    }
+
     let resp = client
         .post(&url)
-        .json(&json!({
-            "text": text.trim(),
-            "voice": voice_name,
-            "language": "pt"
-        }))
+        .json(&payload)
         .send()
         .await
         .map_err(|e| format!("Erro ao chamar Kaggle Worker TTS: {e}"))?;
@@ -200,14 +239,44 @@ async fn generate_voice_via_kaggle(
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     std::fs::write(&out_path, &wav_bytes).map_err(|e| e.to_string())?;
-    let duration = wav_duration_seconds(&out_path).unwrap_or(1.5);
+
+    let mut final_path = out_path.clone();
+    if let Some(ref custom_out) = opts.output_path {
+        if !custom_out.trim().is_empty() {
+            let custom_p = PathBuf::from(custom_out.trim());
+            if let Some(parent) = custom_p.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&custom_p, &wav_bytes).map_err(|e| e.to_string())?;
+            final_path = custom_p;
+        }
+    }
+
+    let duration = wav_duration_seconds(&final_path).unwrap_or(1.5);
+    let eng_label = opts.engine.as_deref().unwrap_or("Kaggle");
 
     Ok(TtsResult {
-        audio_path: out_path.to_string_lossy().to_string(),
+        audio_path: final_path.to_string_lossy().to_string(),
         audio_url: format!("/media/audio/{file_name}"),
         duration_seconds: duration,
-        voice_name: format!("{voice_name} (Kaggle)"),
+        voice_name: format!("{voice_name} ({eng_label} / Kaggle)"),
     })
+}
+
+async fn generate_voice_via_kaggle(
+    settings: &Settings,
+    text: &str,
+    voice_name: &str,
+    filename_prefix: &str,
+) -> Result<TtsResult, String> {
+    generate_voice_via_kaggle_ext(
+        settings,
+        text,
+        voice_name,
+        filename_prefix,
+        &KaggleVoiceOptions::default(),
+    )
+    .await
 }
 
 pub async fn generate_viral_script(

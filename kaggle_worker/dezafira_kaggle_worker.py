@@ -6,10 +6,13 @@ Expõe FastAPI + Cloudflare Tunnel com:
   - POST /intent      (Laya-322M)
   - POST /audio-beats (Librosa beat tracking)
   - POST /video       (Wan-AI/Wan2.1-T2V-1.3B-Diffusers ou Lightricks/LTX-Video)
-  - POST /tts         (Kokoro-ONNX pt-br com fallback Edge-TTS)
+  - POST /tts         (VoxCPM2 Apache-2.0 clonagem/design 48kHz, Kokoro-ONNX pt-br ou fallback Edge-TTS)
+  - POST /voices      (Upload/cadastro de áudio de referência de voz na sessão)
+  - GET  /voices      (Lista perfis de voz cadastrados)
   - POST /llm         (Qwen/Qwen3-Coder-30B-A3B-Instruct GGUF Q4_K_M)
 """
 
+import base64
 import gc
 import io
 import os
@@ -46,6 +49,12 @@ def install_dependencies():
         "librosa",
     ]
     subprocess.check_call(["pip", "install", "-q", *core_pkgs])
+    # VoxCPM2 (Apache-2.0, clonagem de voz e voice design 48kHz) — instalação isolada para não quebrar o worker se houver conflito de versão
+    try:
+        subprocess.check_call(["pip", "install", "-q", "voxcpm"])
+        print("[OK] voxcpm instalado com sucesso.", flush=True)
+    except Exception as exc:
+        print(f"[aviso] Falha ao instalar voxcpm (Kokoro/Edge-TTS continuam ativos): {exc}", flush=True)
 
     cf_bin = Path("/tmp/cloudflared")
     if not cf_bin.exists():
@@ -114,6 +123,49 @@ def create_app():
         text: str
         voice: str = "pf_dora"
         language: str = "pt"
+        engine: str = "auto"  # "voxcpm2", "kokoro", "edge", "auto"
+        reference_audio_b64: str | None = None
+        reference_audio_ext: str = "wav"
+        reference_text: str | None = None
+        style_prompt: str | None = None
+        cfg_value: float = 2.0
+        inference_timesteps: int = 10
+
+    class VoiceUploadReq(BaseModel):
+        name: str
+        audio_b64: str
+        ext: str = "wav"
+        reference_text: str | None = None
+
+    VOICES_DIR = Path("/kaggle/working/voices")
+    VOICES_DIR.mkdir(parents=True, exist_ok=True)
+
+    def _normalize_ref_audio(raw_bytes: bytes, ext: str, dst_wav: Path) -> Path:
+        clean_ext = re.sub(r"[^a-zA-Z0-9]", "", ext or "wav") or "wav"
+        with tempfile.NamedTemporaryFile(suffix=f".{clean_ext}", delete=False) as tmp_in:
+            tmp_in.write(raw_bytes)
+            in_path = Path(tmp_in.name)
+        try:
+            subprocess.check_call(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    str(in_path),
+                    "-ar",
+                    "16000",
+                    "-ac",
+                    "1",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(dst_wav),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return dst_wav
+        finally:
+            in_path.unlink(missing_ok=True)
 
     class LlmReq(BaseModel):
         prompt: str
@@ -125,11 +177,46 @@ def create_app():
     @app.get("/health")
     def health():
         gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        voxcpm_ready = False
+        try:
+            import voxcpm  # noqa: F401
+            voxcpm_ready = True
+        except Exception:
+            pass
+        saved_voices = sorted(p.stem for p in VOICES_DIR.glob("*.wav"))
         return {
             "status": "ok",
             "gpus": gpus,
             "active_model": slot.active_name,
+            "voxcpm2_available": voxcpm_ready,
+            "saved_voices": saved_voices,
         }
+
+    @app.get("/voices")
+    def list_voices():
+        voices = []
+        for wav_file in sorted(VOICES_DIR.glob("*.wav")):
+            txt_file = wav_file.with_suffix(".txt")
+            voices.append(
+                {
+                    "name": wav_file.stem,
+                    "engine": "voxcpm2",
+                    "has_reference_text": txt_file.exists(),
+                }
+            )
+        return {"voices": voices, "kokoro_voices": ["pf_dora", "pm_alex", "pm_santa"]}
+
+    @app.post("/voices")
+    def upload_voice(req: VoiceUploadReq):
+        safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", req.name.strip().lower())
+        if not safe_name:
+            raise HTTPException(status_code=400, detail="Nome de voz inválido")
+        raw = base64.b64decode(req.audio_b64)
+        dst = VOICES_DIR / f"{safe_name}.wav"
+        _normalize_ref_audio(raw, req.ext, dst)
+        if req.reference_text and req.reference_text.strip():
+            dst.with_suffix(".txt").write_text(req.reference_text.strip(), encoding="utf-8")
+        return {"status": "ok", "voice": safe_name, "path": str(dst)}
 
     @app.post("/intent")
     def classify_intent(req: IntentReq):
@@ -286,6 +373,67 @@ def create_app():
 
     @app.post("/tts")
     async def generate_tts(req: TtsReq):
+        # Prioridade 0: VoxCPM2 (Apache-2.0, 48kHz, clonagem de voz ou voice design) quando solicitado ou quando houver áudio de referência
+        saved_ref = VOICES_DIR / f"{re.sub(r'[^a-zA-Z0-9_-]', '_', req.voice.strip().lower())}.wav"
+        wants_voxcpm = (
+            req.engine.lower() == "voxcpm2"
+            or bool(req.reference_audio_b64)
+            or (req.engine.lower() == "auto" and saved_ref.exists())
+        )
+        if wants_voxcpm:
+            tmp_ref_path: Path | None = None
+            try:
+                ref_wav_path: Path | None = None
+                ref_text = (req.reference_text or "").strip() or None
+                if req.reference_audio_b64:
+                    raw = base64.b64decode(req.reference_audio_b64)
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_f:
+                        tmp_ref_path = Path(tmp_f.name)
+                    ref_wav_path = _normalize_ref_audio(raw, req.reference_audio_ext, tmp_ref_path)
+                elif saved_ref.exists():
+                    ref_wav_path = saved_ref
+                    txt_p = saved_ref.with_suffix(".txt")
+                    if not ref_text and txt_p.exists():
+                        ref_text = txt_p.read_text(encoding="utf-8").strip() or None
+
+                def _load_voxcpm2():
+                    from voxcpm import VoxCPM
+
+                    return VoxCPM.from_pretrained(
+                        "openbmb/VoxCPM2",
+                        load_denoiser=False,
+                    )
+
+                with gpu_lock:
+                    model = slot.load("voxcpm2", _load_voxcpm2)
+                    text_input = req.text.strip()
+                    if req.style_prompt and req.style_prompt.strip() and not text_input.startswith("("):
+                        text_input = f"({req.style_prompt.strip()}) {text_input}"
+                    gen_kwargs = {
+                        "text": text_input,
+                        "cfg_value": float(req.cfg_value),
+                        "inference_timesteps": int(req.inference_timesteps),
+                    }
+                    if ref_wav_path is not None:
+                        if ref_text:
+                            gen_kwargs["prompt_wav_path"] = str(ref_wav_path)
+                            gen_kwargs["prompt_text"] = ref_text
+                        else:
+                            gen_kwargs["reference_wav_path"] = str(ref_wav_path)
+                    wav = model.generate(**gen_kwargs)
+                    sr = getattr(getattr(model, "tts_model", None), "sample_rate", 48000)
+
+                buf = io.BytesIO()
+                sf.write(buf, wav, sr, format="WAV", subtype="PCM_16")
+                return Response(content=buf.getvalue(), media_type="audio/wav")
+            except Exception as exc:
+                if req.engine.lower() == "voxcpm2":
+                    raise HTTPException(status_code=500, detail=f"Falha no VoxCPM2: {exc}")
+                print(f"[aviso] VoxCPM2 falhou, caindo para Kokoro/Edge-TTS: {exc}", flush=True)
+            finally:
+                if tmp_ref_path is not None:
+                    tmp_ref_path.unlink(missing_ok=True)
+
         # Prioridade 1: Kokoro-ONNX (compatível com Python 3.13, sem spacy)
         try:
             def _load_kokoro_onnx():
@@ -347,7 +495,7 @@ def create_app():
     return app
 
 
-def start_worker_with_cloudflare(port: int = 8188):
+def start_worker_with_cloudflare(port: int = 8188, keep_alive: bool = True):
     import uvicorn
 
     app = create_app()
@@ -362,28 +510,49 @@ def start_worker_with_cloudflare(port: int = 8188):
 
     cf_log = Path("/tmp/cf.log")
     cf_log.unlink(missing_ok=True)
-    subprocess.Popen(["/tmp/cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}", "--logfile", str(cf_log)])
-    for _ in range(30):
+    cf_proc = subprocess.Popen(
+        ["/tmp/cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}", "--logfile", str(cf_log)]
+    )
+    url = None
+    for _ in range(45):
         time.sleep(1)
         if cf_log.exists():
-            m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", cf_log.read_text())
+            m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", cf_log.read_text(errors="ignore"))
             if m:
                 url = m.group(0)
-                Path("/kaggle/working/tunnel_url.txt").write_text(url, encoding="utf-8")
-                target_api = os.environ.get("DEZAFIRA_PUBLIC_URL", os.environ.get("DESAFIRA_PUBLIC_URL", "https://dezafira.com.br")).rstrip("/")
-                try:
-                    import json as _json
-                    req = urllib.request.Request(
-                        f"{target_api}/api/v1/kaggle/register",
-                        data=_json.dumps({"url": url}).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    urllib.request.urlopen(req, timeout=15)
-                    print(f"\n[OK] URL registrada automaticamente em {target_api}: {url}", flush=True)
-                except Exception as exc:
-                    print(f"\n[aviso] Falha ao auto-registrar em {target_api}: {exc}\nURL: {url}", flush=True)
-                return
+                break
+
+    if not url:
+        raise RuntimeError("Não foi possível obter URL do túnel trycloudflare.com em 45s.")
+
+    Path("/kaggle/working/tunnel_url.txt").write_text(url, encoding="utf-8")
+    print(f"\n====================================================", flush=True)
+    print(f"=== KAGGLE WORKER ONLINE: {url} ===", flush=True)
+    print(f"====================================================\n", flush=True)
+
+    target_api = os.environ.get("DEZAFIRA_PUBLIC_URL", os.environ.get("DESAFIRA_PUBLIC_URL", "https://dezafira.com.br")).rstrip("/")
+    try:
+        import json as _json
+        req = urllib.request.Request(
+            f"{target_api}/api/v1/kaggle/register",
+            data=_json.dumps({"url": url}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        urllib.request.urlopen(req, timeout=15)
+        print(f"[OK] URL registrada automaticamente em {target_api}: {url}", flush=True)
+    except Exception as exc:
+        print(f"[aviso] Falha ao auto-registrar em {target_api}: {exc}\nURL: {url}", flush=True)
+
+    if keep_alive:
+        print("[OK] Worker ativo e aguardando requisições (mantenha esta sessão aberta)...", flush=True)
+        try:
+            while cf_proc.poll() is None and server_thread.is_alive():
+                time.sleep(30)
+        except KeyboardInterrupt:
+            print("[info] Worker encerrado manualmente.", flush=True)
+        finally:
+            cf_proc.terminate()
 
 
 if __name__ == "__main__":

@@ -335,18 +335,28 @@ window.showToast = (msg) => {
   };
 
   document.getElementById("btn-create-render").onclick = async () => {
-    const title = document.getElementById("project-title").value.trim() || "Vídeo InstaTikYou";
+    const title = document.getElementById("project-title").value.trim() || "Vídeo Desafira";
     const voice = document.getElementById("voice-select").value;
     const bgmId = document.getElementById("bgm-select").value || "bgm-carefree";
+    const aspectRatio = document.getElementById("project-aspect")?.value || "9:16";
+    const pipelineMode = document.getElementById("project-mode")?.value || "short";
     const createRes = await fetch("/api/v1/projects", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title, voice_name: voice, bgm_id: bgmId, scenes: timelineScenes }),
+      body: JSON.stringify({
+        title,
+        voice_name: voice,
+        bgm_id: bgmId,
+        aspect_ratio: aspectRatio,
+        pipeline_mode: pipelineMode,
+        scenes: timelineScenes,
+      }),
     });
     if (!createRes.ok) return window.showToast("Erro ao criar projeto.");
     const proj = await createRes.json();
     await fetch(`/api/v1/projects/${proj.id}/render`, { method: "POST" });
-    window.showToast("Renderização iniciada! Acompanhe na aba Resultados.");
+    window.showToast("Renderização iniciada! Acompanhe na Timeline ou em Resultados.");
+    window.refreshTimelineStudio?.(proj.id);
     document.querySelector('[data-tab="results"]').click();
     loadProjects();
   };
@@ -537,6 +547,7 @@ window.showToast = (msg) => {
         if (tools) {
           loadProjects();
           loadProductsAndTraffic();
+          window.refreshTimelineStudio?.();
         }
       }
     } catch {

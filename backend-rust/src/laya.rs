@@ -11,6 +11,8 @@ pub enum LayaIntent {
     CriarRoteiro,
     GerarVideoKaggle,
     GerarVoz,
+    GerarSfx,
+    EditarTimeline,
     RenderizarProjeto,
     OtimizarTrafego,
     ConversaLivre,
@@ -25,6 +27,8 @@ impl LayaIntent {
             Self::CriarRoteiro => "criar_roteiro",
             Self::GerarVideoKaggle => "gerar_video_kaggle",
             Self::GerarVoz => "gerar_voz",
+            Self::GerarSfx => "gerar_sfx",
+            Self::EditarTimeline => "editar_timeline",
             Self::RenderizarProjeto => "renderizar_projeto",
             Self::OtimizarTrafego => "otimizar_trafego",
             Self::ConversaLivre => "conversa_livre",
@@ -81,6 +85,22 @@ pub fn classify_local_fast(message: &str) -> LayaClassification {
     {
         return LayaClassification {
             intent: LayaIntent::GerarVoz.as_str().to_string(),
+            is_write: true,
+            engine: "laya-fast-path".to_string(),
+        };
+    }
+
+    if lower.contains("sfx") || lower.contains("efeito sonoro") || lower.contains("earshot") || lower.contains("whoosh") {
+        return LayaClassification {
+            intent: LayaIntent::GerarSfx.as_str().to_string(),
+            is_write: true,
+            engine: "laya-fast-path".to_string(),
+        };
+    }
+
+    if lower.contains("timeline") || lower.contains("faixa") || lower.contains("16:9") || lower.contains("youtube") {
+        return LayaClassification {
+            intent: LayaIntent::EditarTimeline.as_str().to_string(),
             is_write: true,
             engine: "laya-fast-path".to_string(),
         };

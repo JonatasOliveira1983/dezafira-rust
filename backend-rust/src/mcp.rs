@@ -1,11 +1,13 @@
 use serde_json::{json, Value};
 
 use crate::config::Settings;
-use crate::db::{DbPool, SceneInput};
+use crate::db::{DbPool, SceneInput, TimelineClipInput};
+use crate::ffmpeg::render_timeline_mp4;
 use crate::kaggle_client::{check_kaggle_health, generate_video_kaggle_with_progress, KaggleVideoRequest};
 use crate::library::{EXPRESSIONS_LIST, SCENES_3D_META};
+use crate::sfx::generate_sfx_earshot;
 use crate::traffic::{generate_seo_metadata, TrafficOptimizeRequest};
-use crate::tts::{generate_viral_script, generate_voice_audio};
+use crate::tts::{generate_viral_script, generate_voice_audio, generate_voice_via_kaggle_ext, KaggleVoiceOptions};
 
 pub fn mcp_tools_list() -> Value {
     json!([
@@ -45,24 +47,31 @@ pub fn mcp_tools_list() -> Value {
         },
         {
             "name": "generate_voice",
-            "description": "Gera narração em português do Brasil (.wav) usando Kokoro-ONNX / VoiceStudio no Kaggle GPU (padrão) ou Edge-TTS.",
+            "description": "Gera narração em português do Brasil (.wav) usando VoxCPM2 (clonagem de voz Apache-2.0 48kHz) ou Kokoro-ONNX no Kaggle GPU, ou Edge-TTS.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "text": { "type": "string", "description": "Texto da narração em PT-BR." },
-                    "voice_name": { "type": "string", "description": "Voz Kokoro PT-BR (pf_dora, pm_alex, pm_santa) ou Edge-TTS (pt-BR-AntonioNeural)." },
-                    "use_kaggle": { "type": "boolean", "description": "Padrão true (usa Kaggle Kokoro-ONNX/Edge-TTS sem depender do Gemini)." }
+                    "voice_name": { "type": "string", "description": "Nome do perfil salvo no Kaggle (ex: jonatas), voz Kokoro (pf_dora, pm_alex) ou Edge-TTS." },
+                    "engine": { "type": "string", "enum": ["auto", "voxcpm2", "kokoro"], "description": "Motor de voz no Kaggle GPU (use 'voxcpm2' para voz clonada Apache-2.0)." },
+                    "reference_audio_path": { "type": "string", "description": "Caminho local do áudio de referência (.wav/.m4a/.mp3) para clonar a voz no VoxCPM2." },
+                    "reference_text": { "type": "string", "description": "Transcrição exata do áudio de referência (melhora fidelidade do clone)." },
+                    "style_prompt": { "type": "string", "description": "Instrução opcional de estilo/emoção em inglês para VoxCPM2." },
+                    "output_path": { "type": "string", "description": "Caminho opcional onde salvar uma cópia do WAV gerado (ex: tiktok-shop/audios/audio-01.wav)." },
+                    "use_kaggle": { "type": "boolean", "description": "Padrão true (usa Kaggle GPU)." }
                 },
                 "required": ["text"]
             }
         },
         {
             "name": "create_project",
-            "description": "Cria um projeto de vídeo 9:16 no banco (Turso/SQLite) pronto para renderização.",
+            "description": "Cria um projeto de vídeo (9:16 vertical ou 16:9 horizontal, curto ou longo) no banco (Turso/SQLite) pronto para timeline e renderização.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
+                    "aspect_ratio": { "type": "string", "enum": ["9:16", "16:9"], "description": "9:16 para Reels/TikTok/Shorts ou 16:9 para YouTube horizontal." },
+                    "pipeline_mode": { "type": "string", "enum": ["short", "long"], "description": "short para vídeo curto ou long para vídeo longo." },
                     "narration_lines": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -70,6 +79,58 @@ pub fn mcp_tools_list() -> Value {
                     }
                 },
                 "required": ["title", "narration_lines"]
+            }
+        },
+        {
+            "name": "generate_sfx_earshot",
+            "description": "Gera um efeito sonoro (.wav) em CPU local usando earshot (whoosh, impacto, ambiência, clique, transição).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "description": "Descrição do som em inglês (ex: 'cinematic whoosh transition', 'warm ambient pad', 'soft impact')." },
+                    "duration_seconds": { "type": "number", "description": "Duração em segundos (0.2 a 30.0)." }
+                },
+                "required": ["prompt"]
+            }
+        },
+        {
+            "name": "timeline_add_clip",
+            "description": "Adiciona um clipe em uma faixa da timeline do projeto (video, tts, sfx, music, captions) para aparecer no estúdio estilo CapCut.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "integer" },
+                    "track": { "type": "string", "enum": ["video", "tts", "sfx", "music", "captions"] },
+                    "label": { "type": "string" },
+                    "source_path": { "type": "string" },
+                    "source_url": { "type": "string" },
+                    "start_ms": { "type": "integer" },
+                    "duration_ms": { "type": "integer" },
+                    "volume": { "type": "number" }
+                },
+                "required": ["project_id", "track", "label"]
+            }
+        },
+        {
+            "name": "timeline_get",
+            "description": "Lê o projeto e todas as faixas/clipes atuais da timeline.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "integer" }
+                },
+                "required": ["project_id"]
+            }
+        },
+        {
+            "name": "render_timeline",
+            "description": "Renderiza todas as faixas da timeline (vídeo, narração TTS, SFX earshot, música e legendas) em MP4 final via FFmpeg CPU.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "integer" }
+                },
+                "required": ["project_id"]
             }
         },
         {
@@ -235,19 +296,43 @@ pub async fn execute_mcp_tool(
                 .ok_or_else(|| "Campo 'text' obrigatório".to_string())?;
             let voice = args["voice_name"].as_str().unwrap_or("pf_dora");
             let use_kaggle = args["use_kaggle"].as_bool().unwrap_or(true);
-            let res = generate_voice_audio(
-                settings,
-                text,
-                voice,
-                "Narrador rápido e envolvente em português do Brasil",
-                "hermes",
-                use_kaggle,
-            )
-            .await?;
-            Ok(serde_json::to_value(res).unwrap())
+            let opts = KaggleVoiceOptions {
+                engine: args["engine"].as_str().map(str::to_string),
+                reference_audio_path: args["reference_audio_path"].as_str().map(str::to_string),
+                reference_text: args["reference_text"].as_str().map(str::to_string),
+                style_prompt: args["style_prompt"].as_str().map(str::to_string),
+                output_path: args["output_path"].as_str().map(str::to_string),
+            };
+            let has_ext = opts.engine.is_some()
+                || opts.reference_audio_path.is_some()
+                || opts.output_path.is_some();
+            let res = if has_ext {
+                generate_voice_via_kaggle_ext(settings, text, voice, "hermes", &opts).await?
+            } else {
+                generate_voice_audio(
+                    settings,
+                    text,
+                    voice,
+                    "Narrador rápido e envolvente em português do Brasil",
+                    "hermes",
+                    use_kaggle,
+                )
+                .await?
+            };
+            let mut val = serde_json::to_value(res).unwrap();
+            if !settings.public_base_url.is_empty() {
+                if let Some(rel) = val["audio_url"].as_str() {
+                    if rel.starts_with('/') {
+                        val["public_audio_url"] = json!(format!("{}{}", settings.public_base_url, rel));
+                    }
+                }
+            }
+            Ok(val)
         }
         "create_project" => {
             let title = args["title"].as_str().unwrap_or("Vídeo Desafira");
+            let aspect_ratio = if args["aspect_ratio"].as_str() == Some("16:9") { "16:9" } else { "9:16" };
+            let pipeline_mode = if args["pipeline_mode"].as_str() == Some("long") { "long" } else { "short" };
             let lines: Vec<String> = args["narration_lines"]
                 .as_array()
                 .map(|arr| {
@@ -259,11 +344,12 @@ pub async fn execute_mcp_tool(
             if lines.is_empty() {
                 return Err("narration_lines precisa de ao menos 1 fala".to_string());
             }
+            let scene_dur = if pipeline_mode == "long" { 5.0 } else { 2.5 };
             let scenes: Vec<SceneInput> = lines
                 .into_iter()
                 .map(|line| SceneInput {
                     narration_text: line,
-                    duration_seconds: 1.4,
+                    duration_seconds: scene_dur,
                     scene_3d_id: "office_coffee_3d".to_string(),
                     char_head: "head_cream".to_string(),
                     char_expression: "surprised".to_string(),
@@ -276,16 +362,105 @@ pub async fn execute_mcp_tool(
                 })
                 .collect();
             let proj = db
-                .create_project(
+                .create_project_with_format(
                     title,
-                    "rick-clips-2d3d",
-                    "Charon",
-                    "Narrador rápido de storytelling",
+                    "timeline-studio",
+                    "pm_alex",
+                    "Narrador envolvente de storytelling",
                     "bgm-carefree",
+                    aspect_ratio,
+                    pipeline_mode,
                     &scenes,
                 )
                 .await?;
-            Ok(json!({ "project_id": proj.id, "title": proj.title, "scenes_count": proj.scenes.len() }))
+            Ok(json!({
+                "project_id": proj.id,
+                "title": proj.title,
+                "aspect_ratio": proj.aspect_ratio,
+                "pipeline_mode": proj.pipeline_mode,
+                "scenes_count": proj.scenes.len()
+            }))
+        }
+        "generate_sfx_earshot" => {
+            let prompt = args["prompt"]
+                .as_str()
+                .ok_or_else(|| "Campo 'prompt' obrigatório".to_string())?
+                .to_string();
+            let dur = args["duration_seconds"].as_f64().unwrap_or(1.5);
+            let s = settings.clone();
+            let res = tokio::task::spawn_blocking(move || generate_sfx_earshot(&s, &prompt, dur))
+                .await
+                .map_err(|e| e.to_string())??;
+            let mut val = serde_json::to_value(res).unwrap();
+            if !settings.public_base_url.is_empty() {
+                if let Some(rel) = val["audio_url"].as_str() {
+                    if rel.starts_with('/') {
+                        val["public_audio_url"] = json!(format!("{}{}", settings.public_base_url, rel));
+                    }
+                }
+            }
+            Ok(val)
+        }
+        "timeline_add_clip" => {
+            let project_id = args["project_id"]
+                .as_i64()
+                .ok_or_else(|| "Campo 'project_id' obrigatório".to_string())?;
+            let track = args["track"].as_str().unwrap_or("video").to_string();
+            let label = args["label"].as_str().unwrap_or("Clipe").to_string();
+            let input = TimelineClipInput {
+                track,
+                label,
+                source_path: args["source_path"].as_str().unwrap_or("").to_string(),
+                source_url: args["source_url"].as_str().unwrap_or("").to_string(),
+                start_ms: args["start_ms"].as_i64().unwrap_or(0),
+                duration_ms: args["duration_ms"].as_i64().unwrap_or(3000),
+                trim_start_ms: 0,
+                volume: args["volume"].as_f64().unwrap_or(1.0),
+                meta_json: "{}".to_string(),
+            };
+            let clip = db.add_timeline_clip(project_id, &input).await?;
+            Ok(serde_json::to_value(clip).unwrap())
+        }
+        "timeline_get" => {
+            let project_id = args["project_id"]
+                .as_i64()
+                .ok_or_else(|| "Campo 'project_id' obrigatório".to_string())?;
+            let proj = db
+                .get_project(project_id)
+                .await?
+                .ok_or_else(|| "Projeto não encontrado".to_string())?;
+            let clips = db.list_timeline_clips(project_id).await?;
+            Ok(json!({ "project": proj, "clips": clips }))
+        }
+        "render_timeline" => {
+            let project_id = args["project_id"]
+                .as_i64()
+                .ok_or_else(|| "Campo 'project_id' obrigatório".to_string())?;
+            let proj = db
+                .get_project(project_id)
+                .await?
+                .ok_or_else(|| "Projeto não encontrado".to_string())?;
+            let clips = db.list_timeline_clips(project_id).await?;
+            let out_mp4 = settings
+                .storage_dir
+                .join("renders")
+                .join(format!("timeline_{project_id}.mp4"));
+            let s = settings.clone();
+            let p_clone = proj.clone();
+            let out_clone = out_mp4.clone();
+            let (final_path, dur_s) = tokio::task::spawn_blocking(move || {
+                render_timeline_mp4(&s, &p_clone, &clips, &out_clone)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            db.complete_project_render(project_id, &final_path.to_string_lossy(), dur_s)
+                .await?;
+            Ok(json!({
+                "project_id": project_id,
+                "status": "completed",
+                "duration_seconds": dur_s,
+                "video_url": format!("/media/renders/timeline_{project_id}.mp4")
+            }))
         }
         "optimize_and_schedule_traffic" => {
             let title = args["title"].as_str().unwrap_or("Vídeo Desafira");
@@ -388,48 +563,125 @@ pub async fn execute_mcp_tool(
     }
 }
 
-pub async fn handle_mcp_jsonrpc(settings: &Settings, db: &DbPool, body: &Value) -> Value {
-    let id = body.get("id").cloned().unwrap_or(Value::Null);
-    let method = body["method"].as_str().unwrap_or("");
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
-    match method {
-        "initialize" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": "2024-11-05",
-                "serverInfo": { "name": "desafira-mcp", "version": "2.0.0" },
-                "capabilities": { "tools": {} }
-            }
-        }),
-        "tools/list" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": { "tools": mcp_tools_list() }
-        }),
-        "tools/call" => {
-            let name = body["params"]["name"].as_str().unwrap_or("");
-            let args = &body["params"]["arguments"];
-            match execute_mcp_tool(settings, db, name, args).await {
-                Ok(out) => json!({
+pub fn negotiate_protocol_version(requested: Option<&str>) -> String {
+    if let Some(req) = requested {
+        if SUPPORTED_PROTOCOL_VERSIONS.contains(&req) {
+            return req.to_string();
+        }
+    }
+    "2025-03-26".to_string()
+}
+
+pub struct McpDispatchResult {
+    /// `None` para notificações JSON-RPC sem `id` (HTTP 202 Accepted sem corpo).
+    pub response: Option<Value>,
+    pub protocol_version: Option<String>,
+    pub method: String,
+    pub tool_name: Option<String>,
+    pub ok: bool,
+}
+
+pub async fn handle_mcp_jsonrpc(settings: &Settings, db: &DbPool, body: &Value) -> McpDispatchResult {
+    let has_id = body.get("id").is_some() && !body.get("id").unwrap().is_null();
+    let id = body.get("id").cloned().unwrap_or(Value::Null);
+    let method = body["method"].as_str().unwrap_or("").to_string();
+
+    // Notificações JSON-RPC (sem id): Streamable HTTP exige 202 Accepted sem corpo
+    if !has_id && method.starts_with("notifications/") {
+        return McpDispatchResult {
+            response: None,
+            protocol_version: None,
+            method,
+            tool_name: None,
+            ok: true,
+        };
+    }
+
+    match method.as_str() {
+        "initialize" => {
+            let requested = body["params"]["protocolVersion"].as_str();
+            let negotiated = negotiate_protocol_version(requested);
+            McpDispatchResult {
+                response: Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
-                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&out).unwrap_or_default() }]
+                        "protocolVersion": negotiated,
+                        "serverInfo": { "name": "desafira-mcp", "version": "2.2.0" },
+                        "capabilities": { "tools": { "listChanged": false } }
                     }
-                }),
-                Err(err) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32000, "message": err }
-                }),
+                })),
+                protocol_version: Some(negotiated),
+                method,
+                tool_name: None,
+                ok: true,
             }
         }
-        _ => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": format!("Método MCP não suportado: {method}") }
-        }),
+        "ping" => McpDispatchResult {
+            response: Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
+            })),
+            protocol_version: None,
+            method,
+            tool_name: None,
+            ok: true,
+        },
+        "tools/list" => McpDispatchResult {
+            response: Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": mcp_tools_list() }
+            })),
+            protocol_version: None,
+            method,
+            tool_name: None,
+            ok: true,
+        },
+        "tools/call" => {
+            let name = body["params"]["name"].as_str().unwrap_or("").to_string();
+            let args = &body["params"]["arguments"];
+            match execute_mcp_tool(settings, db, &name, args).await {
+                Ok(out) => McpDispatchResult {
+                    response: Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&out).unwrap_or_default() }]
+                        }
+                    })),
+                    protocol_version: None,
+                    method,
+                    tool_name: Some(name),
+                    ok: true,
+                },
+                Err(err) => McpDispatchResult {
+                    response: Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": err }
+                    })),
+                    protocol_version: None,
+                    method,
+                    tool_name: Some(name),
+                    ok: false,
+                },
+            }
+        }
+        _ => McpDispatchResult {
+            response: Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Método MCP não suportado: {method}") }
+            })),
+            protocol_version: None,
+            method,
+            tool_name: None,
+            ok: false,
+        },
     }
 }
 
@@ -443,5 +695,13 @@ mod tests {
         assert!(tools.as_array().unwrap().len() >= 6);
         let openai = openai_tools_schema();
         assert_eq!(openai.as_array().unwrap().len(), tools.as_array().unwrap().len());
+    }
+
+    #[test]
+    fn test_protocol_negotiation() {
+        assert_eq!(negotiate_protocol_version(Some("2025-06-18")), "2025-06-18");
+        assert_eq!(negotiate_protocol_version(Some("2025-03-26")), "2025-03-26");
+        assert_eq!(negotiate_protocol_version(Some("2024-11-05")), "2024-11-05");
+        assert_eq!(negotiate_protocol_version(Some("2099-01-01")), "2025-03-26");
     }
 }
